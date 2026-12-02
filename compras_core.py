@@ -542,7 +542,7 @@ def migrar_excel_compras(f) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         cc.columns = ["Producto", "Formato"]
         for k, grp in cc.groupby(cc["Producto"].map(norm)):
             fmt_prod[k] = grp["Formato"].astype(str).str.strip().mode().iloc[0]
-    rows, today = [], date.today().isoformat()
+    rows, today = [], datetime.now(__import__("zoneinfo").ZoneInfo("America/Santiago")).date().isoformat()
     for _, r in body.iterrows():
         nombre = str(r.iloc[0]).strip()
         if nombre in ("", "nan"):

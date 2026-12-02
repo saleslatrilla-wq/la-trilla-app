@@ -7,6 +7,23 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+try:
+    from zoneinfo import ZoneInfo
+    _TZ_CL = ZoneInfo("America/Santiago")
+except Exception:
+    from datetime import timezone
+    _TZ_CL = timezone(timedelta(hours=-3))
+
+
+def _ahora_cl():
+    """Fecha y hora de Chile (el servidor corre en UTC)."""
+    return datetime.now(_TZ_CL).replace(tzinfo=None)
+
+
+def _hoy_cl():
+    return _ahora_cl().date()
+
+
 import compras_core as cc
 if "Frecuencia" not in cc.COLS_PROVEEDORES or "Mín. kg compra" not in cc.COLS_PROVEEDORES or "Máx. viajes" not in cc.COLS_PROVEEDORES or "max_viajes" not in cc.distribuir_viajes.__code__.co_varnames:
     st.error("Falta actualizar el archivo **compras_core.py** en GitHub: Compras_app.py y compras_core.py siempre deben subirse juntos. "
@@ -174,7 +191,7 @@ def _cb_guardar_sesion():
         if ss.get("cmp_dirty"):                      # cambios de precios / quiebres aún no guardados en la base
             est["cmp_precios"], est["cmp_dirty"] = ss.cmp_precios, True
         partes = cc.partir(cc.empaquetar(est))
-        ahora = datetime.now()
+        ahora = _ahora_cl()
         sid = ahora.strftime("%Y%m%d-%H%M%S")
         f_ini, f_fin = ss.get("_k_ini"), ss.get("_k_fin")
         det = f"{len(ss.cmp_rep)} productos"
@@ -295,7 +312,7 @@ def _cb_aplicar_stock():
     d = ss.get("_stock_df")
     if d is None or "cmp_rep" not in ss:
         return
-    fch = ss.get("stock_fecha_in") or date.today()
+    fch = ss.get("stock_fecha_in") or _hoy_cl()
     r_ = ss.cmp_rep
     ss.cmp_stock_base = {str(a).strip(): float(b) for a, b in zip(r_["SKU"], r_["Stock"])}
     ss.cmp_stock_base_fecha = ss.get("cmp_stock_fecha") or ss.cmp_meta.get("fecha_fin") or fch
@@ -453,7 +470,7 @@ def _agregar_oferta(producto, proveedor, formato, precio, disponible="Sí"):
     dup = (db["Producto"].map(cc.norm) == cc.norm(producto)) & (db["Proveedor"].map(cc.norm) == cc.norm(proveedor)) \
           & (db["Formato"].astype(str).map(cc.norm) == cc.norm(formato or ""))
     fila = {"Producto": producto, "Formato": formato or "", "Precio Neto Kg": float(precio), "Proveedor": proveedor,
-            "Disponible": disponible, "Actualizado": date.today().isoformat(), "Nota": "Agregado en la app"}
+            "Disponible": disponible, "Actualizado": _hoy_cl().isoformat(), "Nota": "Agregado en la app"}
     if dup.any():                      # misma oferta: se actualiza el precio en vez de duplicar
         for k, v in fila.items():
             db.loc[dup, k] = v
@@ -595,7 +612,7 @@ if _nav == _SECC[0]:
                     ss._stock_df = cc.leer_stock_actual(f_st)
                     ss._sig_stock = (f_st.name, f_st.size)
                     _m = re.search(r"(\d{2})-(\d{2})-(\d{4})", f_st.name)
-                    ss.stock_fecha_in = date(int(_m.group(3)), int(_m.group(2)), int(_m.group(1))) if _m else date.today()
+                    ss.stock_fecha_in = date(int(_m.group(3)), int(_m.group(2)), int(_m.group(1))) if _m else _hoy_cl()
                 except Exception as e:
                     ss.pop("_stock_df", None)
                     st.error(f"No pude leer el stock: {e}")
@@ -703,8 +720,8 @@ if _nav == _SECC[1]:
         st.info("Primero carga los datos en 📥 Datos.")
     else:
         a, b, c = st.columns([1, 1, 1])
-        ini = a.date_input("Desde", value=_keep("ini", date.today() + timedelta(days=1)))
-        fin = b.date_input("Hasta", value=_keep("fin", date.today() + timedelta(days=14)))
+        ini = a.date_input("Desde", value=_keep("ini", _hoy_cl() + timedelta(days=1)))
+        fin = b.date_input("Hasta", value=_keep("fin", _hoy_cl() + timedelta(days=14)))
         colchon = c.number_input("Colchón de seguridad %", 0.0, 100.0, float(_keep("col", 10.0)), 5.0)
         ss._k_ini, ss._k_fin, ss._k_col = ini, fin, colchon
         if fin < ini:
@@ -985,7 +1002,7 @@ def _cb_edit_oferta(clave, prov, fmt_old, pk, fk):
     m = (db["Producto"].map(cc.norm) == clave) & (db["Proveedor"] == prov) & (db["Formato"].astype(str) == str(fmt_old))
     db.loc[m, "Precio Neto Kg"] = precio
     db.loc[m, "Formato"] = fmt_new
-    db.loc[m, "Actualizado"] = date.today().isoformat()
+    db.loc[m, "Actualizado"] = _hoy_cl().isoformat()
     ss.cmp_precios = db
     if ss.cmp_elegido.get(clave) == (prov, fmt_old):
         ss.cmp_elegido[clave] = (prov, fmt_new)
@@ -1016,7 +1033,7 @@ def _cb_quiebre(clave, prov, fmt):
     db = ss.cmp_precios.copy().astype(object)
     m = (db["Producto"].map(cc.norm) == clave) & (db["Proveedor"] == prov) & (db["Formato"].astype(str) == str(fmt))
     db.loc[m, "Disponible"] = "No"
-    db.loc[m, "Actualizado"] = date.today().isoformat()
+    db.loc[m, "Actualizado"] = _hoy_cl().isoformat()
     ss.cmp_precios = db
     # actualización incremental (evita recalcular los ~500 productos)
     pn = ss.cmp_pn
@@ -1706,7 +1723,7 @@ def _viajes_global(lineas):
     """Configuración (n° de viajes y fecha de cada uno) + distribución vigente de TODOS los productos de retiro en bodega.
     Lee los widgets de la 📄 Pedidos → Logística si existen; si no, la última configuración guardada."""
     P = _params_viaje()
-    ini_ = ss.get("_k_ini", date.today() + timedelta(days=1))
+    ini_ = ss.get("_k_ini", _hoy_cl() + timedelta(days=1))
     col_ = float(ss.get("_k_col", 10.0))
     pf = _peso_fn()
     f1_def = ini_
@@ -1761,7 +1778,7 @@ def _cb_sugerir(lineas):
     """Pone el n° de viajes y las fechas que sugiere el algoritmo (descarta lo escrito a mano)."""
     P = _params_viaje()
     pf = _peso_fn()
-    ini_ = ss.get("_k_ini", date.today() + timedelta(days=1))
+    ini_ = ss.get("_k_ini", _hoy_cl() + timedelta(days=1))
     f1 = ini_
     while pf(f1) <= 0:
         f1 += timedelta(days=1)
@@ -1780,7 +1797,7 @@ def _cb_n_viajes(nonce):
     n = int(ss[f"vjn_{nonce}"])
     fe = list(cfg["fechas"])[:n]
     while len(fe) < n:
-        fe.append((fe[-1] if fe else date.today()) + timedelta(days=P["paso"]))
+        fe.append((fe[-1] if fe else _hoy_cl()) + timedelta(days=P["paso"]))
     ss.cmp_vjg_cfg = {"n": n, "fechas": fe}
     ss["_vj_nonce"] = nonce + 1            # widgets de fechas nuevos con las fechas actualizadas
 
@@ -1797,12 +1814,12 @@ def _pedidos_despacho(grp, inf):
     Devuelve {'cal': [(límite, despacho)], 'lins': líneas, 'asig': DataFrame V1..Vn} o None."""
     if inf.get("retiro") or not (inf.get("desp") or inf.get("fechas")):
         return None
-    ini_ = ss.get("_k_ini", date.today() + timedelta(days=1))
+    ini_ = ss.get("_k_ini", _hoy_cl() + timedelta(days=1))
     fin_ = ss.get("_k_fin", ini_ + timedelta(days=14))
     if inf.get("fechas"):
-        cal = cc.calendario_fechas(date.today(), inf.get("desp_txt", ""), inf.get("lim_txt", ""), fin_)
+        cal = cc.calendario_fechas(_hoy_cl(), inf.get("desp_txt", ""), inf.get("lim_txt", ""), fin_)
     else:
-        cal = cc.calendario_despacho(date.today(), inf["desp"], inf.get("lim", []), fin_)
+        cal = cc.calendario_despacho(_hoy_cl(), inf["desp"], inf.get("lim", []), fin_)
     if not cal:
         return None
     lins = _lineas_viaje(grp)
@@ -1843,7 +1860,7 @@ def _aplicar_minimo(asig, lins, n, mk):
 
 def _info_stock(lineas, asig, j, fecha):
     """{Clave: (stock hoy, stock al llegar, dura hasta)} para las líneas del pedido/viaje j (1..n), incluyendo lo pedido hasta j."""
-    ini_ = ss.get("_k_ini", date.today() + timedelta(days=1))
+    ini_ = ss.get("_k_ini", _hoy_cl() + timedelta(days=1))
     pre = cc._prefijo_pesos(ini_, _peso_fn())
     ln = {l["Clave"]: l for l in lineas}
     out = {}
@@ -1961,7 +1978,16 @@ def _render_viajes(lineas, vj):
     with st.form("form_vj"):
         st.caption("Ordenado por urgencia (los que se agotan antes, arriba). Escribe cuántos bultos van en cada viaje; "
                    "la suma de los viajes debe ser igual al total del plan.")
-        edv = st.data_editor(view, hide_index=True, use_container_width=True, key="edvj", height=420,
+        # fondo suave que alterna por proveedor: se ve de un vistazo en qué proveedor estás trabajando
+        _tonos = ["#e8f1fb", "#fdf1e0", "#e9f6ea", "#f3e9f8"]
+        _rk = {p_: i for i, p_ in enumerate(sorted(view["Proveedor"].unique(), key=cc.norm))}
+        _gid = view["Proveedor"].map(_rk)          # un tono fijo por proveedor (se mantiene aunque ordenes la tabla por cualquier columna)
+        _col_fila = [f"background-color: {_tonos[g % len(_tonos)]}; color: #1f2937" for g in _gid]
+        try:
+            _vista_ed = view.style.apply(lambda d: pd.DataFrame([[c] * d.shape[1] for c in _col_fila], index=d.index, columns=d.columns), axis=None)
+        except Exception:
+            _vista_ed = view
+        edv = st.data_editor(_vista_ed, hide_index=True, use_container_width=True, key="edvj", height=420,
                              disabled=["Prioridad", "Producto", "Proveedor", "Formato", "Peso bulto", "Se agota", "Total"],
                              column_config=cfgcols)
         ok_btn = st.form_submit_button("💾 Aplicar distribución", type="primary")
@@ -2050,7 +2076,7 @@ def _excel_hoja_ruta(lineas, vj):
                         x.alignment = Alignment(wrap_text=True, vertical="center")
                 ws.row_dimensions[r].height = 21
                 r += 1
-    ws0.append(["Hoja de ruta · " + date.today().strftime("%d/%m/%Y")])
+    ws0.append(["Hoja de ruta · " + _hoy_cl().strftime("%d/%m/%Y")])
     ws0["A1"].font = Font(bold=True, size=15)
     ws0.append([])
     ws0.append(["Viaje", "Fecha", "Proveedor", "Líneas", "Peso kg", "Total neto $"])
@@ -2073,7 +2099,7 @@ def _render_plan_ruta(lineas, vj):
     """Una pestaña por viaje: a qué proveedores ir y qué retirar en cada uno."""
     try:
         st.download_button("🖨️ Descargar hoja de ruta para imprimir (Excel)", _excel_hoja_ruta(lineas, vj),
-                           file_name=f"Hoja_de_ruta_{date.today():%Y%m%d}.xlsx", key="dl_hoja_ruta",
+                           file_name=f"Hoja_de_ruta_{_hoy_cl():%Y%m%d}.xlsx", key="dl_hoja_ruta",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            help="Una hoja por viaje, ordenada por proveedor y producto (A–Z), con casilla ☐ para marcar lo retirado. Lista para imprimir en A4.")
     except Exception as e_:
@@ -2210,7 +2236,7 @@ if _nav == _SECC[4]:
                     "Define los viajes y sus fechas en 📄 Pedidos → Logística y viajes.")
 
         _cal = []
-        _hoy = date.today()
+        _hoy = _hoy_cl()
         for p_, d_ in sorted(desp_de.items()):
             fl_ = None
             for j_, (C_, D_) in enumerate(d_["cal"], start=1):
@@ -2319,12 +2345,12 @@ if _nav == _SECC[4]:
                     g2.to_excel(xw, sheet_name=nm, index=False)
             if len(sinp):
                 sinp[["Producto", "Comprar kg"]].to_excel(xw, sheet_name="Sin proveedor", index=False)
-        st.download_button("📥 Descargar Excel de órdenes", buf.getvalue(), file_name=f"Ordenes_Compra_{date.today():%Y%m%d}.xlsx",
+        st.download_button("📥 Descargar Excel de órdenes", buf.getvalue(), file_name=f"Ordenes_Compra_{_hoy_cl():%Y%m%d}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
         estado = st.selectbox("Estado al guardar", ["Cotizada", "Pedida"])
         if st.button("💾 Guardar en historial de órdenes (Google Sheets)", type="primary"):
-            stamp = datetime.now().strftime("%Y%m%d-%H%M")
+            stamp = _ahora_cl().strftime("%Y%m%d-%H%M")
             provs = {p: i for i, p in enumerate(ok["Proveedor"].unique(), 1)}
             filas = []
             for prov, grp in ok.groupby("Proveedor", sort=False):
@@ -2332,13 +2358,13 @@ if _nav == _SECC[4]:
                 if prov in viajes_de:
                     for j in sorted(viajes_de[prov]):
                         for l in _lineas_de_viaje(lins_ret, vj["asig"], j, prov):
-                            filas.append({"Fecha": date.today().isoformat(), "N° Orden": f"{base_no}-V{j}", "Proveedor": prov,
+                            filas.append({"Fecha": _hoy_cl().isoformat(), "N° Orden": f"{base_no}-V{j}", "Proveedor": prov,
                                           "Producto": l["Producto"], "Formato": l["Formato"], "Bultos": l["BultosV"], "Kg": l["KgV"],
                                           "Precio Neto Kg": l["Precio"], "Total Neto": round(l["NetoV"], 0), "Estado": estado,
                                           "Viaje": j, "Fecha Viaje": vj["fechas"][j - 1].isoformat()})
                 else:
                     for r in grp.to_dict("records"):
-                        filas.append({"Fecha": date.today().isoformat(), "N° Orden": base_no, "Proveedor": prov,
+                        filas.append({"Fecha": _hoy_cl().isoformat(), "N° Orden": base_no, "Proveedor": prov,
                                       "Producto": r["Producto"], "Formato": r["Formato"], "Bultos": r["Bultos"], "Kg": r["Kg total"],
                                       "Precio Neto Kg": r["Precio Neto Kg"], "Total Neto": r["Total Neto"], "Estado": estado,
                                       "Viaje": "", "Fecha Viaje": ""})
