@@ -13,7 +13,33 @@ if "Frecuencia" not in cc.COLS_PROVEEDORES or "Mín. kg compra" not in cc.COLS_P
              "Sube la última versión de compras_core.py y reinicia la app (Manage app → Reboot).")
     st.stop()
 
-# Acceso: controlado por el Modo Administrador único (La_Trilla_app.py).
+# ---------------- Contraseña del módulo ----------------
+import hashlib, hmac
+_PW_SHA256 = "23b1cc0f5125ec67c962e2d049f22ea0ef49133d57ca28618451df5e57b15274"      # contraseña por defecto (sólo su huella); mejor: definir COMPRAS_PASSWORD en los Secrets de Streamlit
+
+
+def _pw_ok(x):
+    try:
+        sec = st.secrets.get("COMPRAS_PASSWORD")
+    except Exception:
+        sec = None
+    if sec:
+        return hmac.compare_digest(str(x), str(sec))
+    return hmac.compare_digest(hashlib.sha256(str(x).encode()).hexdigest(), _PW_SHA256)
+
+
+if not st.session_state.get("cmp_unlocked"):
+    st.markdown("#### 🔒 Compras y Reposición")
+    with st.form("form_pw_compras"):
+        _pw = st.text_input("Contraseña del módulo", type="password")
+        _go = st.form_submit_button("Desbloquear", type="primary")
+    if _go:
+        if _pw_ok(_pw):
+            st.session_state.cmp_unlocked = True
+            st.rerun()
+        else:
+            st.error("Contraseña incorrecta.")
+    st.stop()
 
 # Se ejecuta con exec() desde La_Trilla_app.py, igual que el resto de los módulos.
 spreadsheet = st.session_state.google_spreadsheet
@@ -852,7 +878,10 @@ if _nav == _SECC[1]:
 
         f1, f2, f3 = st.columns([2, 2, 1])
         tipos = sorted(nec["Tipo"].dropna().unique())
-        sel_t = f1.multiselect("Tipo de producto", tipos, default=[t for t in tipos if t.startswith("MP.") or t.startswith("ReV.")] or tipos)
+        # mismo filtro que el Plan de compra (clave compartida "plan_tipos"): lo que eliges aquí se ve también allá
+        _opts = sorted(set(tipos) | set(ss.get("plan_tipos", [])))
+        _def_t = None if "plan_tipos" in ss else ([t for t in tipos if t.startswith("MP.") or t.startswith("ReV.")] or tipos)
+        sel_t = f1.multiselect("Tipo de producto (también filtra el Plan de compra)", _opts, key="plan_tipos", default=_def_t)
         txt = f2.text_input("🔎 Buscar producto")
         solo = f3.toggle("Sólo a comprar", True)
         v = nec[nec["Tipo"].isin(sel_t)]
@@ -1137,10 +1166,10 @@ def _plan_panel():
     _sg_set = set(_nn.index[_nn["Siempre"]]) if "Siempre" in _nn else set()
     _pp_map = _nn["Por procesados kg"].to_dict() if "Por procesados kg" in _nn else {}
     _tp_set = set(_nn.index[_nn["Temporada"]]) if "Temporada" in _nn else set()
-    tipos = sorted(plan_all["Tipo"].unique())
+    tipos = sorted(set(plan_all["Tipo"].unique()) | set(ss.get("plan_tipos", [])))
     with st.expander("Filtrar por tipo de producto"):
         _def = None if "plan_tipos" in ss else ([t for t in tipos if t.startswith("MP.") or t.startswith("ReV.")] or tipos)
-        sel_t = st.multiselect("Tipos", tipos, key="plan_tipos", default=_def)
+        sel_t = st.multiselect("Tipos (el mismo filtro de Análisis → Cobertura)", tipos, key="plan_tipos", default=_def)
     plan = plan_all[plan_all["Tipo"].isin(sel_t) | plan_all["Clave"].isin(_sg_set)]     # los agregados a mano se ven aunque su tipo esté filtrado
     if txt.strip():
         plan = plan[plan["Producto"].str.contains(txt.strip(), case=False, na=False)]
@@ -1690,7 +1719,22 @@ def _viajes_global(lineas):
            tuple(fechas), P["buf"], P["llenar"], ini_, col_, P["cap"], tuple(sorted(_max_viajes_map().items())))
     st_ = ss.cmp_vjg_asig
     if st_ is None or st_["sig"] != sig:
-        st_ = {"sig": sig, "df": cc.distribuir_viajes(lineas, fechas, ini_, pf, P["buf"], col_, P["cap"], P["llenar"], _max_viajes_map())}
+        nuevo_df = cc.distribuir_viajes(lineas, fechas, ini_, pf, P["buf"], col_, P["cap"], P["llenar"], _max_viajes_map())
+        manual = False
+        if st_ is not None and st_.get("manual") and tuple(st_["sig"][1]) == tuple(fechas):
+            # lo que el usuario ya repartió a mano se conserva (aunque cambie el plan u otros parámetros) en las líneas cuyo total no cambió
+            old = st_["df"].set_index("Clave")
+            vc = [f"V{j + 1}" for j in range(n)]
+            if all(c in old.columns for c in vc):
+                tot_old = old[vc].sum(axis=1)
+                tot_new = {l["Clave"]: l["Bultos"] for l in lineas}
+                for i in nuevo_df.index:
+                    cl = nuevo_df.at[i, "Clave"]
+                    if cl in old.index and int(tot_old[cl]) == int(tot_new.get(cl, -1)):
+                        for c in vc:
+                            nuevo_df.at[i, c] = int(old.at[cl, c])
+                        manual = True
+        st_ = {"sig": sig, "df": nuevo_df, "manual": manual}
         ss.cmp_vjg_asig = st_
     pb = {l["Clave"]: l["Peso bulto"] for l in lineas}
     return {"n": n, "fechas": fechas, "fechas_raw": raw, "asig": st_["df"], "sig": sig, "pb": pb,
@@ -1924,12 +1968,108 @@ def _render_viajes(lineas, vj):
             nuevo = asig.copy()
             for c_ in vcols:
                 nuevo[c_] = edv[c_].fillna(0).astype(int).values
-            ss.cmp_vjg_asig = {"sig": vj["sig"], "df": nuevo}
+            ss.cmp_vjg_asig = {"sig": vj["sig"], "df": nuevo, "manual": True}
             st.rerun()
+
+
+def _excel_hoja_ruta(lineas, vj):
+    """Excel listo para imprimir: una hoja resumen y una hoja por viaje (proveedores en orden alfabético, productos A–Z, casilla ☐ para ir marcando)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    ws0 = wb.active
+    ws0.title = "Resumen"
+    fino = Side(style="thin", color="999999")
+    caja = Border(left=fino, right=fino, top=fino, bottom=fino)
+    gris, azul = PatternFill("solid", fgColor="D9D9D9"), PatternFill("solid", fgColor="DDEBF7")
+
+    def _setup(ws, widths, titulo_fila=None):
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        ws.page_setup.orientation = "portrait"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_margins.left = ws.page_margins.right = 0.4
+        ws.page_margins.top = ws.page_margins.bottom = 0.5
+        if titulo_fila:
+            ws.print_title_rows = titulo_fila
+        ws.oddFooter.center.text = "Página &P de &N"
+
+    resumen = []
+    for j in range(1, vj["n"] + 1):
+        fl = _lineas_de_viaje(lineas, vj["asig"], j)
+        if not fl:
+            continue
+        ws = wb.create_sheet(f"Viaje {j}")
+        _setup(ws, [5, 46, 16, 9, 12, 14, 22], "3:3")
+        ws["A1"] = f"VIAJE {j} · {_fecha_es(vj['fechas'][j - 1])}"
+        ws["A1"].font = Font(bold=True, size=15)
+        ws["A2"] = f"{len(set(l['Proveedor'] for l in fl))} proveedores · {len(fl)} líneas · {_num(sum(l['PesoV'] for l in fl), 1)} kg de camión"
+        ws["A2"].font = Font(italic=True, color="555555")
+        for c, t in enumerate(["✓", "Producto", "Formato", "Bultos", "Peso kg", "Total neto $", "Notas"], 1):
+            x = ws.cell(row=3, column=c, value=t)
+            x.font, x.fill, x.border = Font(bold=True), gris, caja
+            x.alignment = Alignment(horizontal="center")
+        r = 4
+        for prov in sorted({l["Proveedor"] for l in fl}, key=cc.norm):
+            ls = sorted([l for l in fl if l["Proveedor"] == prov], key=lambda l: cc.norm(l["Producto"]))
+            ws.cell(row=r, column=1, value="☐")
+            ws.cell(row=r, column=2, value=prov.upper()).font = Font(bold=True, size=12)
+            ws.cell(row=r, column=5, value=sum(l["PesoV"] for l in ls)).number_format = '#,##0.0'
+            ws.cell(row=r, column=6, value=round(sum(l["NetoV"] for l in ls))).number_format = '"$"#,##0'
+            for c in range(1, 8):
+                x = ws.cell(row=r, column=c)
+                x.fill, x.border = azul, caja
+                if c in (5, 6):
+                    x.font = Font(bold=True)
+            resumen.append((j, prov, len(ls), sum(l["PesoV"] for l in ls), sum(l["NetoV"] for l in ls)))
+            r += 1
+            for l in ls:
+                vals = ["☐", l["Producto"], l["Formato"] or "(kg)", l["BultosV"], l["PesoV"], round(l["NetoV"]), ""]
+                for c, v in enumerate(vals, 1):
+                    x = ws.cell(row=r, column=c, value=v)
+                    x.border = caja
+                    if c == 1:
+                        x.alignment = Alignment(horizontal="center")
+                    if c == 5:
+                        x.number_format = '#,##0.0'
+                    if c == 6:
+                        x.number_format = '"$"#,##0'
+                    if c == 2:
+                        x.alignment = Alignment(wrap_text=True, vertical="center")
+                ws.row_dimensions[r].height = 21
+                r += 1
+    ws0.append(["Hoja de ruta · " + date.today().strftime("%d/%m/%Y")])
+    ws0["A1"].font = Font(bold=True, size=15)
+    ws0.append([])
+    ws0.append(["Viaje", "Fecha", "Proveedor", "Líneas", "Peso kg", "Total neto $"])
+    for c in range(1, 7):
+        x = ws0.cell(row=3, column=c)
+        x.font, x.fill, x.border = Font(bold=True), gris, caja
+    for j, prov, n_, pk, nt in resumen:
+        ws0.append([f"Viaje {j}", _fecha_es(vj["fechas"][j - 1]), prov, n_, pk, round(nt)])
+        for c in range(1, 7):
+            ws0.cell(row=ws0.max_row, column=c).border = caja
+        ws0.cell(row=ws0.max_row, column=5).number_format = '#,##0.0'
+        ws0.cell(row=ws0.max_row, column=6).number_format = '"$"#,##0'
+    _setup(ws0, [10, 16, 36, 8, 12, 16], "3:3")
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 def _render_plan_ruta(lineas, vj):
     """Una pestaña por viaje: a qué proveedores ir y qué retirar en cada uno."""
+    try:
+        st.download_button("🖨️ Descargar hoja de ruta para imprimir (Excel)", _excel_hoja_ruta(lineas, vj),
+                           file_name=f"Hoja_de_ruta_{date.today():%Y%m%d}.xlsx", key="dl_hoja_ruta",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           help="Una hoja por viaje, ordenada por proveedor y producto (A–Z), con casilla ☐ para marcar lo retirado. Lista para imprimir en A4.")
+    except Exception as e_:
+        st.caption(f"No se pudo generar la hoja de ruta: {e_}")
     tabs = st.tabs([f"Viaje {j + 1} · {_fecha_es(vj['fechas'][j])} · {_num(vj['pesos'][j])} kg" for j in range(vj["n"])])
     for j, tb in enumerate(tabs, 1):
         with tb:
