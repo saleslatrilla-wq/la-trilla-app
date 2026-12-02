@@ -28,7 +28,15 @@ def _pw_ok(x):
     return hmac.compare_digest(hashlib.sha256(str(x).encode()).hexdigest(), _PW_SHA256)
 
 
-if not st.session_state.get("cmp_unlocked"):
+def _admin_activo():
+    """True si el Modo Administrador de la app está activo (cualquier bandera de sesión con 'admin' en el nombre y valor verdadero)."""
+    try:
+        return any(v is True for k, v in st.session_state.items() if "admin" in str(k).lower())
+    except Exception:
+        return False
+
+
+if not (_admin_activo() or st.session_state.get("cmp_unlocked")):
     st.markdown("#### 🔒 Compras y Reposición")
     with st.form("form_pw_compras"):
         _pw = st.text_input("Contraseña del módulo", type="password")
