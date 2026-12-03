@@ -165,7 +165,7 @@ ss.setdefault("cmp_bultos", {})
 
 # ===================== Guardar / continuar el análisis =====================
 _SNAP_KEYS = ["cmp_rep", "cmp_meta", "cmp_ventas", "cmp_cal_hist", "cmp_cal_fut", "cmp_cal_fut_sig", "cmp_feriados",
-              "cmp_elegido", "cmp_rev", "cmp_excl", "cmp_bultos", "cmp_cur", "cmp_vjg_cfg", "cmp_vjg_asig",
+              "cmp_elegido", "cmp_rev", "cmp_excl", "cmp_bultos", "cmp_cur", "cmp_vjg_cfg", "cmp_vjg_asig", "cmp_vjg_manual",
               "_k_ini", "_k_fin", "_k_col", "_k_crit", "_k_ver", "_k_busca", "plan_tipos",
               "_k_vj_cap", "_k_vj_max", "_k_vj_buf", "_k_vj_paso", "_k_vj_llenar",
               "cmp_ventas_lin", "cmp_esp_repite", "_k_metodo", "_k_esp_mult", "_k_esp_min",
@@ -1710,6 +1710,7 @@ def _max_viajes_map():
 
 
 ss.setdefault("cmp_vjg_cfg", None)     # {n, f1, paso}
+ss.setdefault("cmp_vjg_manual", None)   # {n, v:{Clave:[bultos por viaje]}}: reparto hecho a mano
 ss.setdefault("cmp_vjg_asig", None)    # {sig, df}
 
 
@@ -1746,19 +1747,28 @@ def _viajes_global(lineas):
     if st_ is None or st_["sig"] != sig:
         nuevo_df = cc.distribuir_viajes(lineas, fechas, ini_, pf, P["buf"], col_, P["cap"], P["llenar"], _max_viajes_map())
         manual = False
-        if st_ is not None and st_.get("manual") and tuple(st_["sig"][1]) == tuple(fechas):
-            # lo que el usuario ya repartió a mano se conserva (aunque cambie el plan u otros parámetros) en las líneas cuyo total no cambió
-            old = st_["df"].set_index("Clave")
+        store = ss.get("cmp_vjg_manual") or {}
+        if store.get("n") == n and store.get("v"):
+            # el reparto hecho a mano se conserva por producto: igual si el total no cambió; si cambió (p. ej. otro proveedor o formato),
+            # se respeta la misma proporción entre viajes
             vc = [f"V{j + 1}" for j in range(n)]
-            if all(c in old.columns for c in vc):
-                tot_old = old[vc].sum(axis=1)
-                tot_new = {l["Clave"]: l["Bultos"] for l in lineas}
-                for i in nuevo_df.index:
-                    cl = nuevo_df.at[i, "Clave"]
-                    if cl in old.index and int(tot_old[cl]) == int(tot_new.get(cl, -1)):
-                        for c in vc:
-                            nuevo_df.at[i, c] = int(old.at[cl, c])
-                        manual = True
+            tot_new = {l["Clave"]: int(l["Bultos"]) for l in lineas}
+            for i in nuevo_df.index:
+                cl = nuevo_df.at[i, "Clave"]
+                ov = store["v"].get(cl)
+                if not ov or sum(ov) <= 0:
+                    continue
+                T = tot_new.get(cl, 0)
+                if T == sum(ov):
+                    vals = list(ov)
+                else:
+                    ex = [T * x / sum(ov) for x in ov]
+                    vals = [int(x) for x in ex]
+                    for k in sorted(range(n), key=lambda k: ex[k] - vals[k], reverse=True)[:T - sum(vals)]:
+                        vals[k] += 1
+                for c, v_ in zip(vc, vals):
+                    nuevo_df.at[i, c] = int(v_)
+                manual = True
         st_ = {"sig": sig, "df": nuevo_df, "manual": manual}
         ss.cmp_vjg_asig = st_
     pb = {l["Clave"]: l["Peso bulto"] for l in lineas}
@@ -1771,6 +1781,7 @@ def _estado_carga(w, cap, mx):
 
 
 def _cb_redistribuir():
+    ss.cmp_vjg_manual = None
     ss.cmp_vjg_asig = None
 
 
@@ -1787,6 +1798,7 @@ def _cb_sugerir(lineas):
     fechas = [f1 + timedelta(days=p0 * i) for i in range(n0)]
     ss.cmp_vjg_cfg = {"n": n0, "fechas": fechas}
     ss["_vj_nonce"] = ss.get("_vj_nonce", 0) + 1
+    ss.cmp_vjg_manual = None
     ss.cmp_vjg_asig = None
 
 
@@ -2002,6 +2014,10 @@ def _render_viajes(lineas, vj):
             nuevo = asig.copy()
             for c_ in vcols:
                 nuevo[c_] = edv[c_].fillna(0).astype(int).values
+            _st = dict((ss.get("cmp_vjg_manual") or {}).get("v", {})) if (ss.get("cmp_vjg_manual") or {}).get("n") == n else {}
+            for _, r_ in nuevo.iterrows():
+                _st[r_["Clave"]] = [int(r_[c_]) for c_ in vcols]
+            ss.cmp_vjg_manual = {"n": n, "v": _st}
             ss.cmp_vjg_asig = {"sig": vj["sig"], "df": nuevo, "manual": True}
             st.rerun()
 
