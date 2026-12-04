@@ -56,10 +56,12 @@ if not st.session_state.global_logged_in:
     col1, col2, col3 = st.columns([3, 2, 3])
     with col2:
         # Imagen con manejo de error
-        try:
-            st.image("LOGO Blanco sin Fondo.png", width=220)
-        except:
-            st.markdown("### 🌾 La Trilla")
+        _l, _c, _r = st.columns([1, 6, 1])
+        with _c:
+            try:
+                st.image("LOGO Blanco sin Fondo.png", use_container_width=True)
+            except:
+                st.markdown("### 🌾 La Trilla")
         
         password = st.text_input("Contraseña del sistema", type="password", placeholder="Ingresa la contraseña")
         
