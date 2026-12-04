@@ -103,9 +103,12 @@ def deshacer(idx):
 
 
 COLOR = {"URGENTE": "🟣", "QUIEBRE": "🔴", "BAJO": "🟠", "MANTENER": "🟡"}
+ETIQ = {"URGENTE": "Urgente", "QUIEBRE": "Quiebre", "BAJO": "Stock bajo", "MANTENER": "Mantener"}
 
 # ===================== Vista del plan (todos) =====================
 def vista_plan():
+    st.markdown("<style>[data-testid='stVerticalBlockBorderWrapper']{padding:0.3rem 0.6rem}"
+                "[data-testid='stVerticalBlockBorderWrapper'] p{margin-bottom:0.1rem}</style>", unsafe_allow_html=True)
     plan = leer_plan()
     if plan.empty:
         st.info("Aún no hay plan. El administrador debe subir los reportes y generar el plan del día.")
@@ -116,39 +119,42 @@ def vista_plan():
     plan = plan[plan["Fecha"] == fecha_plan].copy()
     plan["Orden"] = pd.to_numeric(plan["Orden"], errors="coerce")
     plan = plan.sort_values("Orden")
+    plan = plan[plan["Estado"].isin(["pendiente", "hecho"])]
     pend, hechos = plan[plan["Estado"] == "pendiente"], plan[plan["Estado"] == "hecho"]
     env2madre, _ = mapa()
     parc = parciales_dict()
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Pendientes", len(pend)); c2.metric("Hechos", len(hechos)); c3.metric("Plan del", fecha_plan)
+    un = lambda df: sum(sum(int(pc._num(u)) for u in json.loads(x).values()) for x in df["Items"])
+    tot_p, tot_u = len(plan), un(plan)
+    frac = (un(hechos) / tot_u) if tot_u else 0.0
+    st.progress(min(1.0, frac), text=f"✅ {len(hechos)} de {tot_p} productos · {un(hechos)} de {tot_u} unidades  ({round(frac * 100)}%)")
 
-    st.markdown("#### 📋 Por envasar")
     if pend.empty:
-        st.success("🎉 Todo el plan de hoy está hecho.")
+        st.success("🎉 Todo el plan está hecho.")
     for idx, r in pend.iterrows():
         items = json.loads(r["Items"])
         texto, n, pa, falta = pc.material(r["Madre"], pc._num(r["Kg_envase"]),
                                           pc.kg_items(items, env2madre), parc.get(r["Madre"], 0.0), pc._num(r["Stock_kg"]))
-        a, b, c, d, e = st.columns([1.1, 2.6, 2.6, 3.2, 1.2])
-        a.markdown(f"{COLOR.get(r['Prioridad'], '⚪')} **{r['Prioridad']}**")
-        b.markdown(f"**{r['Madre']}**" + (f"  \n_{r['Nota']}_" if r["Nota"] else ""))
-        c.markdown(f"**Envasar:** {pc.texto_items(items)}")
-        d.markdown(f"{texto}" + (f"  \n⚠️ faltan {pc.fmt(falta)} kg de materia prima" if falta > 0 else ""))
-        if e.button("✔ Listo", key=f"ok_{idx}", use_container_width=True):
-            marcar_listo(idx)
-            st.rerun()
-        st.divider()
+        with st.container(border=True):
+            a, b, c, d = st.columns([4, 2.6, 3.6, 1.3], vertical_alignment="center")
+            a.markdown(f"{COLOR.get(r['Prioridad'], '⚪')} **{r['Madre']}**  \n"
+                       f"<span style='font-size:0.8rem;opacity:.7'>{ETIQ.get(r['Prioridad'], r['Prioridad'])}"
+                       f"{' · ' + r['Nota'] if r['Nota'] else ''}</span>", unsafe_allow_html=True)
+            b.markdown("  \n".join(f"**{int(u)}** × {pc.formato_corto(e)}" for e, u in items.items()))
+            c.markdown(f"📦 {texto}" + (f"  \n⚠️ faltan {pc.fmt(falta)} kg de materia prima" if falta > 0 else ""))
+            if d.button("✔ Listo", key=f"ok_{idx}", use_container_width=True, type="primary"):
+                marcar_listo(idx)
+                st.rerun()
 
     if not hechos.empty:
-        st.markdown("#### ✅ Hechos hoy")
+        st.markdown("##### ✅ Hechos")
         for idx, r in hechos.iterrows():
             items = json.loads(r["Items"])
-            a, b, c, d = st.columns([1.1, 5.2, 3.2, 1.2])
-            a.markdown(f"✅ {r['Hora']}")
-            b.markdown(f"~~{r['Madre']} — {pc.texto_items(items)}~~")
-            c.caption(r["Resumen"])
-            if d.button("↩ Deshacer", key=f"un_{idx}", use_container_width=True):
+            a, b, c = st.columns([0.8, 7, 1.3], vertical_alignment="center")
+            a.caption(r["Hora"])
+            b.markdown(f"~~{r['Madre']} — {pc.texto_items(items)}~~  <span style='font-size:0.8rem;opacity:.6'>{r['Resumen']}</span>",
+                       unsafe_allow_html=True)
+            if c.button("↩ Deshacer", key=f"un_{idx}", use_container_width=True):
                 deshacer(idx)
                 st.rerun()
 

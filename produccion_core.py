@@ -9,6 +9,8 @@ COLS_PLAN = ["Fecha", "Orden", "Prioridad", "Madre", "Items", "Kg_envase", "Stoc
              "Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]
 COLS_PARC = ["Madre", "Kg", "Nota", "Actualizado"]
 
+MERMA_KG = 0.25   # restos menores a esto no se registran como parcial
+
 PARAMS = {  # valor por defecto de los parámetros editables
     "umbral_dias": 3,            # bajo estos días de cobertura entra al plan
     "dias_alta": 14, "dias_media": 10, "dias_baja": 5,   # cobertura objetivo según rotación
@@ -126,11 +128,14 @@ def material(madre, kgm, kg_uso, p, stock_kg):
     eps = 1e-6
     if kg_uso <= p + eps:
         pa = max(0.0, p - kg_uso)
+        pa = 0.0 if pa < MERMA_KG else pa
         ab = "abierta" if e in ("caja", "bolsa") else "abierto"
         return f"Usar {e} {ab} ({fmt(kg_uso)} kg de los {fmt(p)} kg)", 0, pa, 0.0
     rem = kg_uso - p
     n = math.ceil(rem / kgm - eps)
     pa = max(0.0, p + n * kgm - kg_uso)
+    if pa < MERMA_KG:
+        pa = 0.0                      # un resto tan pequeño no se guarda como parcial
     falta = max(0.0, n * kgm - stock_kg)
     partes = []
     if p > eps:
@@ -139,6 +144,16 @@ def material(madre, kgm, kg_uso, p, stock_kg):
     t = " + ".join(partes)
     t += " · completa" if pa < eps and n >= 1 and p <= eps else (f" · queda {'abierta' if e in ('caja', 'bolsa') else 'abierto'} con {fmt(pa)} kg" if pa > eps else "")
     return t[0].upper() + t[1:], n, pa, falta
+
+
+def _rellenar(esc, f, meta):
+    """Suma unidades del formato más grande que quepa hasta acercarse a 'meta' kg."""
+    while True:
+        resto = meta - sum(esc[e] * f[e] for e in esc)
+        cab = [e for e in esc if f[e] <= resto + 1e-6]
+        if not cab:
+            return esc
+        esc[max(cab, key=lambda e: f[e])] += 1
 
 
 def _ajustar_a_envase(units, f, kgm, p, stock_kg, medio):
@@ -152,7 +167,7 @@ def _ajustar_a_envase(units, f, kgm, p, stock_kg, medio):
         k = disp / kg
         units = {e: math.floor(u * k) for e, u in units.items()}
         units = {e: u for e, u in units.items() if u > 0}
-        return units
+        return _rellenar(units, f, disp) if units else units
     rem = kg - p
     if rem > 0:
         full = math.floor(rem / kgm)
@@ -163,7 +178,7 @@ def _ajustar_a_envase(units, f, kgm, p, stock_kg, medio):
             while sum(esc[e] * f[e] for e in esc) > disp + 1e-6:
                 m = max(esc, key=lambda e: esc[e] * f[e])
                 esc[m] -= 1
-            return esc
+            return _rellenar(esc, f, p + (full + 1) * kgm)
     return units
 
 
@@ -284,5 +299,10 @@ def kg_items(items, env2madre):
     return sum(_num(u) * env2madre.get(e, (None, 0))[1] for e, u in items.items())
 
 
+def formato_corto(e):
+    """'Pasas Rubias Env. 250gr' -> '250 gr'"""
+    return re.sub(r"(\d)\s*(gr|kg|g|ml|lt|l)\b", r"\1 \2", e.split(" Env. ")[-1].strip(), flags=re.I)
+
+
 def texto_items(items):
-    return ", ".join(f"{int(u)} × {e.split(' Env. ')[-1]}" for e, u in items.items())
+    return " · ".join(f"{int(u)} × {formato_corto(e)}" for e, u in items.items())
