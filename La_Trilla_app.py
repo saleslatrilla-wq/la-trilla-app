@@ -2,9 +2,7 @@ import streamlit as st
 from pathlib import Path
 
 st.set_page_config(
-    page_title="🧩 Sistema Integral",
-    layout="wide",
-    page_icon="📊"
+    page_icon="🥜"
 )
 
 # ===================== CARPETAS =====================
@@ -53,14 +51,14 @@ if "global_logged_in" not in st.session_state:
     st.session_state.global_logged_in = False
 
 if not st.session_state.global_logged_in:
-    # Logo (825 px, centrado)
+    # Logo (660 px, centrado)
     try:
         import base64
         with open("LOGO Blanco sin Fondo.png", "rb") as _f:
             _b64 = base64.b64encode(_f.read()).decode()
         st.markdown(
             f'<div style="text-align:center"><img src="data:image/png;base64,{_b64}" '
-            f'style="width:825px;max-width:95%;height:auto;display:block;margin:0 auto;"></div>',
+            f'style="width:660px;max-width:95%;height:auto;display:block;margin:0 auto;"></div>',
             unsafe_allow_html=True)
     except Exception:
         st.markdown("<h3 style='text-align:center'>🌾 La Trilla</h3>", unsafe_allow_html=True)
