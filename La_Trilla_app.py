@@ -53,9 +53,6 @@ if "global_logged_in" not in st.session_state:
     st.session_state.global_logged_in = False
 
 if not st.session_state.global_logged_in:
-    st.title("🔐 La Trilla - Sistema Integral")
-    st.subheader("Iniciar Sesión")
-    
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         # Imagen con manejo de error
