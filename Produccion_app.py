@@ -48,11 +48,7 @@ if "logged_in" not in st.session_state:
     st.session_state.username = ""
 
 USUARIOS = {
-    "Joannahan": "q1w2e3r4Trilla.",
-    "Daniela": "q1w2e3r4Trilla.",
-    "Gonzalo": "q1w2e3r4Trilla.",
-    "envasados": "envasados253",
-    "vendedor": "vendedor253",
+    "joa": "joa",
 }
 
 is_admin = st.session_state.get("username") in ["Joannahan", "Daniela", "Gonzalo"]
