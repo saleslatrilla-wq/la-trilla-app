@@ -53,16 +53,15 @@ if "global_logged_in" not in st.session_state:
     st.session_state.global_logged_in = False
 
 if not st.session_state.global_logged_in:
+    st.markdown("<style>div[data-testid='stImage']{display:flex;justify-content:center}</style>", unsafe_allow_html=True)
+    # Logo (550 px, centrado)
+    try:
+        st.image("LOGO Blanco sin Fondo.png", width=550)
+    except:
+        st.markdown("### 🌾 La Trilla")
+
     col1, col2, col3 = st.columns([3, 2, 3])
     with col2:
-        # Imagen con manejo de error
-        _l, _c, _r = st.columns([1, 6, 1])
-        with _c:
-            try:
-                st.image("LOGO Blanco sin Fondo.png", use_container_width=True)
-            except:
-                st.markdown("### 🌾 La Trilla")
-        
         password = st.text_input("Contraseña del sistema", type="password", placeholder="Ingresa la contraseña")
         
         if st.button("Entrar al Sistema", type="primary", use_container_width=True):
