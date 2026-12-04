@@ -155,7 +155,11 @@ ETIQ = {"URGENTE": "Urgente", "QUIEBRE": "Quiebre", "BAJO": "Stock bajo", "MANTE
 # ===================== Vista del plan (todos) =====================
 def vista_plan():
     st.markdown("<style>[data-testid='stVerticalBlockBorderWrapper']{padding:0.3rem 0.6rem}"
-                "[data-testid='stVerticalBlockBorderWrapper'] p{margin-bottom:0.1rem}</style>", unsafe_allow_html=True)
+                "[data-testid='stVerticalBlockBorderWrapper'] p{margin-bottom:0.1rem}"
+                "button[kind='primary'],[data-testid='stBaseButton-primary']{background-color:#2e9e5b;border-color:#2e9e5b;color:#fff}"
+                "button[kind='primary']:hover,[data-testid='stBaseButton-primary']:hover{background-color:#237a46;border-color:#237a46;color:#fff}"
+                "button[kind='primary']:active,[data-testid='stBaseButton-primary']:active{background-color:#1c6339;border-color:#1c6339;color:#fff}"
+                "</style>", unsafe_allow_html=True)
     plan = leer_plan()
     if plan.empty:
         st.info("Aún no hay plan. El administrador debe subir los reportes y generar el plan del día.")
@@ -174,7 +178,16 @@ def vista_plan():
     un = lambda df: sum(sum(int(pc._num(u)) for u in json.loads(x).values()) for x in df["Items"])
     tot_p, tot_u = len(plan), un(plan)
     frac = (un(hechos) / tot_u) if tot_u else 0.0
-    st.progress(min(1.0, frac), text=f"✅ {len(hechos)} de {tot_p} productos · {un(hechos)} de {tot_u} unidades  ({round(frac * 100)}%)")
+    pct = round(min(1.0, frac) * 100)
+    hue = int(120 * min(1.0, frac))                      # 0 = rojo ... 120 = verde
+    color = f"hsl({hue}, 70%, 42%)"
+    st.markdown(
+        f"<div style='font-size:0.9rem;margin-bottom:4px'>{'🎉' if pct >= 100 else '✅'} "
+        f"<b>{len(hechos)} de {tot_p}</b> productos · {un(hechos)} de {tot_u} unidades "
+        f"<b style='color:{color}'>({pct}%)</b></div>"
+        f"<div style='background:#e9ecef;border-radius:8px;height:14px;overflow:hidden;margin-bottom:12px'>"
+        f"<div style='width:{pct}%;height:100%;background:{color};border-radius:8px;transition:width .4s,background .4s'></div></div>",
+        unsafe_allow_html=True)
 
     if pend.empty:
         st.success("🎉 Todo el plan está hecho.")
@@ -204,6 +217,24 @@ def vista_plan():
             if c.button("↩ Deshacer", key=f"un_{r['Fecha']}_{r['Madre']}", use_container_width=True):
                 deshacer(r["Fecha"], r["Madre"])
                 st.rerun()
+
+
+# ===================== Parciales (solo lectura para todos) =====================
+def vista_parciales():
+    st.markdown("##### 📦 Cajas, sacos y bolsas abiertos")
+    st.caption("Lo que ya está abierto y sobró. Úsenlo primero antes de abrir uno nuevo.")
+    d = leer(S_PARC, pc.COLS_PARC)
+    d["Kg"] = pd.to_numeric(d["Kg"], errors="coerce")
+    d = d[d["Kg"] > 0].sort_values("Madre")
+    if d.empty:
+        st.info("No hay envases abiertos en este momento.")
+        return
+    for _, r in d.iterrows():
+        with st.container(border=True):
+            a, b, c = st.columns([5, 2, 2.4], vertical_alignment="center")
+            a.markdown(f"**{r['Madre']}**")
+            b.markdown(f"**{pc.fmt(r['Kg'])} kg** restantes")
+            c.caption(f"desde {str(r['Actualizado'])[:16]}")
 
 
 # ===================== Administración =====================
@@ -383,11 +414,16 @@ def vista_config():
 
 # ===================== Pantalla =====================
 st.title("🏭 Producción / Envasado")
-if ES_ADMIN:
-    t1, t2, t3 = st.tabs(["📋 Plan del día", "🔐 Administración", "⚙️ Configuración"])
-    with t1: vista_plan()
-    with t2: vista_admin()
-    with t3: vista_config()
-else:
+nombres = ["📋 Plan del día", "📦 Abiertos"] + (["🔐 Administración", "⚙️ Configuración"] if ES_ADMIN else [])
+tabs = st.tabs(nombres)
+with tabs[0]:
     vista_plan()
+with tabs[1]:
+    vista_parciales()
+if ES_ADMIN:
+    with tabs[2]:
+        vista_admin()
+    with tabs[3]:
+        vista_config()
+else:
     st.caption("Administración y configuración: activa el Modo Administrador en la barra lateral.")
