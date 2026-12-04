@@ -1,591 +1,340 @@
-import streamlit as st
-import pandas as pd
+# Módulo 2 · Producción / Envasado (plan diario)
+# Se ejecuta con exec() desde La_Trilla_app.py. Requiere produccion_core.py en la misma carpeta.
 import json
-import io
-from datetime import datetime, date
-import copy
-import numpy as np
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import pandas as pd
+import streamlit as st
+import produccion_core as pc
 
-st.set_page_config(page_title="La Trilla - Envasado", layout="wide", page_icon="🥜")
-
-# ===================== CONEXIÓN A GOOGLE SHEETS =====================
 spreadsheet = st.session_state.google_spreadsheet
+ES_ADMIN = bool(st.session_state.get("admin_mode", False))
+TZ = ZoneInfo("America/Santiago")
+HOY = datetime.now(TZ).date()
+S_PLAN, S_PARC, S_CFG, S_STK, S_SINMP = "produccion_plan", "produccion_parciales", "produccion_config", "produccion_stock_mp", "produccion_sin_mp"
 
-def load_sheet(sheet_name):
+
+# ===================== Google Sheets =====================
+def leer(nombre, cols=None):
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-        data = worksheet.get_all_values()
-        if not data or len(data) < 2:
-            return pd.DataFrame()
-        headers = data[0]
-        rows = data[1:]
-        df = pd.DataFrame(rows, columns=headers)
-        numeric_cols = ['Stock MP (kg)', 'Stock Actual', 'Unidades a Envasar', 'Kg Usados', 
-                        'Stock Final', 'Cobertura (semanas)', 'Formato en Kg', 'demanda_semanal']
-        for col in numeric_cols:
-            if col in df.columns:
-                df[col] = df[col].apply(lambda x: str(x).replace('.', '').replace(',', '.') if isinstance(x, str) else x)
-                df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-        return df
-    except Exception as e:
-        st.error(f"Error cargando hoja {sheet_name}: {e}")
-        return pd.DataFrame()
+        ws = spreadsheet.worksheet(nombre)
+        v = ws.get_all_values()
+    except Exception:
+        v = []
+    if not v:
+        return pd.DataFrame(columns=cols or [])
+    df = pd.DataFrame(v[1:], columns=v[0]).astype(object)
+    if cols:
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ""
+        df = df[cols]
+    return df
 
-def save_sheet(sheet_name, df):
+
+def guardar(nombre, df, cols=None):
+    cols = cols or list(df.columns)
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-    except:
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="2000", cols="50")
-    worksheet.clear()
-    if not df.empty:
-        worksheet.update([df.columns.values.tolist()] + df.values.tolist())
-    else:
-        worksheet.update([[]])
+        ws = spreadsheet.worksheet(nombre)
+    except Exception:
+        ws = spreadsheet.add_worksheet(title=nombre, rows="2000", cols=str(max(10, len(cols))))
+    ws.clear()
+    vals = [cols] + [["" if (x is None or (isinstance(x, float) and pd.isna(x))) else str(x) for x in row]
+                     for row in df.reindex(columns=cols).values.tolist()]
+    ws.update(vals)
 
-# ==================== SISTEMA DE LOGIN ====================
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-    st.session_state.username = ""
 
-USUARIOS = {
-    "joa": "joa",
-}
+@st.cache_data(ttl=600, show_spinner=False)
+def cargar_productos():
+    return leer("productos")
 
-is_admin = st.session_state.get("username") in ["Joannahan", "Daniela", "Gonzalo"]
-is_vendedor = st.session_state.get("username") == "vendedor"
 
-def login():
-    if not st.session_state.logged_in:
-        st.title("🔐 La Trilla - Envasado")
-        st.subheader("Iniciar Sesión")
-        col1, col2, col3 = st.columns([1, 2, 1])
-        with col2:
-            username = st.text_input("Usuario", placeholder="Ingresa tu usuario")
-            password = st.text_input("Contraseña", type="password", placeholder="Ingresa tu contraseña")
-            if st.button("Ingresar", type="primary", use_container_width=True):
-                if username in USUARIOS and USUARIOS[username] == password:
-                    st.session_state.logged_in = True
-                    st.session_state.username = username
-                    st.success(f"✅ Bienvenido, {username}!")
-                    st.rerun()
-                else:
-                    st.error("❌ Usuario o contraseña incorrecta")
-        return False
-    return True
+def mapa():
+    return pc.mapa_productos(cargar_productos())
 
-if not login():
-    st.stop()
 
-# ==================== LOG DE MOVIMIENTOS (Google Sheets) ====================
-def cargar_movimientos():
-    df = load_sheet("movimientos_log")
-    return df.to_dict('records') if not df.empty else []
+def parciales_dict():
+    d = leer(S_PARC, pc.COLS_PARC)
+    return {r["Madre"]: pc._num(r["Kg"]) for _, r in d.iterrows() if r["Madre"] and pc._num(r["Kg"]) > 0}
 
-def guardar_movimiento(usuario, producto, movimientos, detalle_final):
-    movimientos_log = cargar_movimientos()
-    ahora = datetime.now()
-    registro = {
-        "fecha": ahora.strftime("%Y-%m-%d"),
-        "hora": ahora.strftime("%H:%M:%S"),
-        "timestamp": ahora.strftime("%Y-%m-%d %H:%M:%S"),
-        "usuario": usuario,
-        "producto": producto,
-        "movimientos": movimientos,
-        "detalle_final": detalle_final
-    }
-    movimientos_log.append(registro)
-    df_log = pd.DataFrame(movimientos_log)
-    save_sheet("movimientos_log", df_log)
 
-# ==================== BOX WAREHOUSE (Google Sheets) ====================
-def cargar_boxes():
-    df = load_sheet("box_warehouse")
-    boxes = {}
-    # Inicializar todas las cajas vacías por defecto
-    for letra in "ABCDEFGHIJKL":
-        for num in range(1, 5):
-            boxes[f"{letra}{num}"] = {}
-    if df.empty or "caja" not in df.columns:
-        return boxes
-    for _, row in df.iterrows():
-        caja = str(row.get("caja", "")).strip()
-        producto = str(row.get("producto", "")).strip()
-        unidades = row.get("unidades", 0)
-        if caja and producto:
-            if caja not in boxes:
-                boxes[caja] = {}
-            try:
-                boxes[caja][producto] = int(unidades)
-            except (ValueError, TypeError):
-                boxes[caja][producto] = 0
-    return boxes
+def guardar_parciales(dic, nota=""):
+    ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    prev = leer(S_PARC, pc.COLS_PARC).set_index("Madre")["Nota"].to_dict() if True else {}
+    df = pd.DataFrame([{"Madre": m, "Kg": round(k, 3), "Nota": nota or prev.get(m, ""), "Actualizado": ahora}
+                       for m, k in dic.items() if k > 1e-6], columns=pc.COLS_PARC)
+    guardar(S_PARC, df, pc.COLS_PARC)
 
-def guardar_boxes(boxes):
-    rows = []
-    for caja, contenido in boxes.items():
-        if contenido:
-            for producto, unidades in contenido.items():
-                rows.append({"caja": caja, "producto": producto, "unidades": unidades})
-        else:
-            # Guardar la caja vacía igual para que no desaparezca
-            rows.append({"caja": caja, "producto": "", "unidades": 0})
-    df = pd.DataFrame(rows)
-    save_sheet("box_warehouse", df)
-boxes_almacen = cargar_boxes()
-# ==================== PROGRESO Y HISTORIAL (Google Sheets) ====================
-PROGRESO_SHEET = "progreso_envasado"
-HISTORIAL_SHEET = "historial_produccion"
 
-def cargar_progreso():
-    df = load_sheet(PROGRESO_SHEET)
-    if df.empty:
-        return {}
-    progreso = {}
-    for _, row in df.iterrows():
-        key = row["key"]
-        progreso[key] = {
-            "unidades_real": int(row.get("unidades_real", 0)),
-            "completado": bool(row.get("completado", False))
-        }
-    return progreso
+def leer_plan():
+    return leer(S_PLAN, pc.COLS_PLAN)
 
-def guardar_progreso(progreso):
-    rows = []
-    for key, data in progreso.items():
-        rows.append({
-            "key": key,
-            "unidades_real": data["unidades_real"],
-            "completado": data["completado"]
-        })
-    df = pd.DataFrame(rows)
-    save_sheet(PROGRESO_SHEET, df)
 
-def cargar_historial():
-    df = load_sheet(HISTORIAL_SHEET)
-    if df.empty:
-        return {}
-    return dict(zip(df["fecha"], df["unidades"]))
+def stock_mp_dict():
+    d = leer(S_STK, ["Producto", "Disponible", "Fecha"])
+    return {r["Producto"]: pc._num(r["Disponible"]) for _, r in d.iterrows()}
 
-def guardar_historial(historial):
-    df = pd.DataFrame(list(historial.items()), columns=["fecha", "unidades"])
-    save_sheet(HISTORIAL_SHEET, df)
 
-progreso_actual = cargar_progreso()
-if "progreso_anterior" not in st.session_state:
-    st.session_state.progreso_anterior = copy.deepcopy(progreso_actual)
-if "cajas_asignadas" not in st.session_state:
-    st.session_state.cajas_asignadas = {}
+# ===================== Registro de un ✔ Listo / deshacer =====================
+def marcar_listo(idx):
+    plan = leer_plan()
+    parc = parciales_dict()
+    r = plan.loc[idx]
+    items = json.loads(r["Items"])
+    env2madre, _ = mapa()
+    kgm, stock_kg = pc._num(r["Kg_envase"]), pc._num(r["Stock_kg"])
+    p = parc.get(r["Madre"], 0.0)
+    texto, n, pa, falta = pc.material(r["Madre"], kgm, pc.kg_items(items, env2madre), p, stock_kg)
+    plan.loc[idx, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = \
+        ["hecho", datetime.now(TZ).strftime("%H:%M"), str(round(p, 3)), str(round(pa, 3)), texto]
+    parc[r["Madre"]] = pa
+    guardar(S_PLAN, plan, pc.COLS_PLAN)          # se guarda en el mismo momento
+    guardar_parciales(parc)
 
-historial = cargar_historial()
 
-# ==================== CARGA DE PLAN (solo si no es vendedor) ====================
-# POR ESTO:
-if not is_vendedor:
-    df_plan = load_sheet("Plan_Envasado_Actual")
-else:
-    df_plan = pd.DataFrame(columns=["Producto MP", "Formato", "Stock MP (kg)", 
-                                     "Unidades a Envasar", "Kg Usados", "Cobertura (semanas)"])
+def deshacer(idx):
+    plan = leer_plan()
+    parc = parciales_dict()
+    r = plan.loc[idx]
+    parc[r["Madre"]] = pc._num(r["Parcial_antes"])
+    plan.loc[idx, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = ["pendiente", "", "", "", ""]
+    guardar(S_PLAN, plan, pc.COLS_PLAN)
+    guardar_parciales(parc)
 
-# ==================== ESTILOS Y SESIÓN ====================
-st.markdown("""
-<style>
-    .stNumberInput input { inputmode: decimal !important; -webkit-appearance: none; -moz-appearance: textfield; }
-</style>
-""", unsafe_allow_html=True)
 
-if "vista_seleccionada" not in st.session_state:
-    st.session_state.vista_seleccionada = "Lista de Prioridad"
-if "busqueda_forzada" not in st.session_state:
-    st.session_state.busqueda_forzada = ""
+COLOR = {"URGENTE": "🟣", "QUIEBRE": "🔴", "BAJO": "🟠", "MANTENER": "🟡"}
 
-# ==================== BARRA LATERAL ====================
-st.sidebar.header("Filtros y Navegación")
-opciones_vista = ["Dashboard", "Lista de Prioridad", "Gráfico Diario", "BOX warehouse"]
-if is_vendedor:
-    opciones_vista = ["BOX warehouse"]  # Solo BOX para vendedor
-vista = st.sidebar.selectbox("Vista", opciones_vista, index=0)
-busqueda = st.sidebar.text_input("Buscar producto", value=st.session_state.busqueda_forzada)
-if busqueda != st.session_state.busqueda_forzada:
-    st.session_state.busqueda_forzada = ""
-st.sidebar.divider()
-if st.sidebar.button("🚪 Cerrar Sesión"):
-    st.session_state.logged_in = False
-    st.session_state.username = ""
-    st.rerun()
+# ===================== Vista del plan (todos) =====================
+def vista_plan():
+    plan = leer_plan()
+    if plan.empty:
+        st.info("Aún no hay plan. El administrador debe subir los reportes y generar el plan del día.")
+        return
+    fecha_plan = max(plan["Fecha"])
+    if fecha_plan != HOY.isoformat():
+        st.warning(f"⚠️ Este plan es del {fecha_plan}. Aún no se genera el de hoy.")
+    plan = plan[plan["Fecha"] == fecha_plan].copy()
+    plan["Orden"] = pd.to_numeric(plan["Orden"], errors="coerce")
+    plan = plan.sort_values("Orden")
+    pend, hechos = plan[plan["Estado"] == "pendiente"], plan[plan["Estado"] == "hecho"]
+    env2madre, _ = mapa()
+    parc = parciales_dict()
 
-# ==================== GENERADOR DE PLAN (SOLO ADMIN) ====================
-if is_admin:
-    with st.sidebar.expander("📤 Generar Plan de Envasado (Admin)"):
-        st.caption("Sube ProductInputData.xlsx → genera Plan_Envasado_Actual")
-        uploaded_file = st.file_uploader("📁 Selecciona ProductInputData.xlsx", type=["xlsx"], key="input_uploader")
-        if uploaded_file is not None:
-            if st.button("🚀 Procesar y Generar Plan de Envasado", type="primary", use_container_width=True):
-                with st.spinner("Analizando datos y generando el plan..."):
-                    try:
-                        df = pd.read_excel(uploaded_file, sheet_name="Datos_Limpios")
-                        df.columns = [str(col).strip() for col in df.columns]
-                        numeric_cols = ['Stock Actual', 'Formato en Kg'] + [col for col in df.columns if "Semana" in str(col)]
-                        for col in numeric_cols:
-                            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-                        df['demanda_semanal'] = df[[col for col in df.columns if "Semana" in str(col)]].sum(axis=1) / 4.0
-                        
-                        # === LÓGICA EXACTA DEL CÓDIGO ORIGINAL ===
-                        df_mp = df[(df['Grupo_ID'].notna()) & (df['Sub_ID'].astype(str).str.contains(r'\.0$|^\d+$', regex=True))].copy()
-                        df_env = df[(df['Grupo_ID'].notna()) & (~df['Sub_ID'].astype(str).str.contains(r'\.0$|^\d+$', regex=True))].copy()
-                        df_mp['Stock_kg'] = df_mp['Stock Actual'] * df_mp['Formato en Kg']
-                        
-                        resultados = []
-                        for grupo in sorted(df_mp['Grupo_ID'].unique()):
-                            mp_rows = df_mp[df_mp['Grupo_ID'] == grupo]
-                            stock_total_mp = float(mp_rows['Stock_kg'].sum())
-                            if not mp_rows.empty:
-                                mp_principal = mp_rows.loc[mp_rows['Stock_kg'].idxmax()]
-                                nombre_mp = str(mp_principal['Producto']).strip()
-                            else:
-                                continue
-                            if stock_total_mp <= 0.5: 
-                                continue
-                            envs = df_env[(df_env['Grupo_ID'] == grupo) & (df_env['demanda_semanal'] > 0.1)].copy()
-                            if envs.empty: 
-                                continue
-                            formatos = []
-                            total_demanda_kg = 0.0
-                            for _, row in envs.iterrows():
-                                peso = float(row['Formato en Kg'])
-                                if peso <= 0: continue
-                                demanda = float(row['demanda_semanal'])
-                                stock_actual = float(row['Stock Actual'])
-                                nombre_fmt = str(row['Formato']).strip()
-                                formatos.append({'formato': nombre_fmt, 'peso': peso, 'demanda': demanda, 'stock_actual': stock_actual})
-                                total_demanda_kg += demanda * peso
-                            if not formatos: continue
-                            cobertura_objetivo = stock_total_mp / total_demanda_kg
-                            distribucion = {}
-                            kg_usados = 0.0
-                            for fmt in formatos:
-                                stock_final_target = fmt['demanda'] * cobertura_objetivo
-                                unidades = max(0, int(np.ceil(stock_final_target - fmt['stock_actual'])))
-                                kg_necesario = unidades * fmt['peso']
-                                if kg_usados + kg_necesario > stock_total_mp:
-                                    unidades = int((stock_total_mp - kg_usados) / fmt['peso'])
-                                    kg_necesario = unidades * fmt['peso']
-                                stock_final = fmt['stock_actual'] + unidades
-                                cobertura = round(stock_final / fmt['demanda'], 2)
-                                distribucion[fmt['formato']] = {
-                                    'stock_actual': int(fmt['stock_actual']),
-                                    'unidades_envasar': unidades,
-                                    'kg_usados': round(kg_necesario, 2),
-                                    'stock_final': int(stock_final),
-                                    'cobertura_semanas': cobertura,
-                                    'peso': fmt['peso']
-                                }
-                                kg_usados += kg_necesario
-                            kg_sobrante = stock_total_mp - kg_usados
-                            if kg_sobrante > 0.5:
-                                small_first = sorted(formatos, key=lambda x: x['peso'])
-                                for fmt in small_first:
-                                    extra = int(kg_sobrante / fmt['peso'])
-                                    if extra > 0:
-                                        key = fmt['formato']
-                                        distribucion[key]['unidades_envasar'] += extra
-                                        distribucion[key]['kg_usados'] += round(extra * fmt['peso'], 2)
-                                        distribucion[key]['stock_final'] += extra
-                                        distribucion[key]['cobertura_semanas'] = round(distribucion[key]['stock_final'] / fmt['demanda'], 2)
-                                        kg_sobrante -= extra * fmt['peso']
-                                    if kg_sobrante < fmt['peso']: break
-                            utilizacion = round((stock_total_mp - kg_sobrante) / stock_total_mp * 100, 1)
-                            resultados.append({
-                                'producto': nombre_mp,
-                                'stock_mp_kg': round(stock_total_mp, 2),
-                                'distribucion': distribucion,
-                                'kg_sobrante': round(kg_sobrante, 2),
-                                'utilizacion_%': utilizacion,
-                                'cobertura_objetivo': round(cobertura_objetivo, 2)
-                            })
-                        
-                        # Construir DataFrame final (exacto al original)
-                        filas = []
-                        for r in resultados:
-                            distrib_items = sorted(r['distribucion'].items(), key=lambda x: x[1]['peso'])
-                            for fmt_name, d in distrib_items:
-                                porcentaje = round((d['kg_usados'] / r['stock_mp_kg'] * 100), 1) if r['stock_mp_kg'] > 0 else 0
-                                filas.append({
-                                    'Producto MP': r['producto'],
-                                    'Stock MP (kg)': r['stock_mp_kg'],
-                                    'Formato': fmt_name,
-                                    'Stock Actual': d['stock_actual'],
-                                    'Unidades a Envasar': d['unidades_envasar'],
-                                    'Kg Usados': d['kg_usados'],
-                                    '% Stock Asignado': f"{porcentaje}%",
-                                    'Stock Final': d['stock_final'],
-                                    'Cobertura (semanas)': d['cobertura_semanas']
-                                })
-                        df_final = pd.DataFrame(filas)
-                        
-                        # Guardar en Google Sheets (reemplaza el Excel)
-                        save_sheet("Plan_Envasado_Actual", df_final)
-                        
-                        st.success("✅ ¡Plan generado correctamente! Guardado en Google Sheets como 'Plan_Envasado_Actual'")
-                        st.dataframe(df_final, use_container_width=True)
-                        st.cache_data.clear()
-                        st.session_state.vista_seleccionada = "Lista de Prioridad"
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"❌ Error al procesar: {str(e)}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Pendientes", len(pend)); c2.metric("Hechos", len(hechos)); c3.metric("Plan del", fecha_plan)
 
-st.sidebar.caption("Versión 1.6 - Google Sheets • Lógica 100% original")
+    st.markdown("#### 📋 Por envasar")
+    if pend.empty:
+        st.success("🎉 Todo el plan de hoy está hecho.")
+    for idx, r in pend.iterrows():
+        items = json.loads(r["Items"])
+        texto, n, pa, falta = pc.material(r["Madre"], pc._num(r["Kg_envase"]),
+                                          pc.kg_items(items, env2madre), parc.get(r["Madre"], 0.0), pc._num(r["Stock_kg"]))
+        a, b, c, d, e = st.columns([1.1, 2.6, 2.6, 3.2, 1.2])
+        a.markdown(f"{COLOR.get(r['Prioridad'], '⚪')} **{r['Prioridad']}**")
+        b.markdown(f"**{r['Madre']}**" + (f"  \n_{r['Nota']}_" if r["Nota"] else ""))
+        c.markdown(f"**Envasar:** {pc.texto_items(items)}")
+        d.markdown(f"{texto}" + (f"  \n⚠️ faltan {pc.fmt(falta)} kg de materia prima" if falta > 0 else ""))
+        if e.button("✔ Listo", key=f"ok_{idx}", use_container_width=True):
+            marcar_listo(idx)
+            st.rerun()
+        st.divider()
 
-# ==================== PROGRESO GENERAL DEL PLAN ====================
-if not df_plan.empty:
-    total_kg_plan = df_plan["Kg Usados"].sum()
-    total_kg_real = 0
-    productos_completados = 0
-    for producto, group in df_plan.groupby("Producto MP"):
-        key_producto = producto.replace(" ", "_").replace(".", "")
-        kg_real_prod = 0
-        completado = True
-        for _, row in group.iterrows():
-            key_formato = f"{key_producto}_{row['Formato']}"
-            unidades_real = progreso_actual.get(key_formato, {}).get("unidades_real", 0)
-            if row["Unidades a Envasar"] > 0:
-                kg_real_prod += unidades_real * row["Kg Usados"] / row["Unidades a Envasar"]
-            if not progreso_actual.get(key_formato, {}).get("completado", False):
-                completado = False
-        total_kg_real += kg_real_prod
-        if completado:
-            productos_completados += 1
-    porcentaje_global = (total_kg_real / total_kg_plan * 100) if total_kg_plan > 0 else 0
-else:
-    total_kg_plan = 0
-    total_kg_real = 0
-    porcentaje_global = 0
-    productos_completados = 0
-
-st.subheader("📊 Progreso General del Plan")
-col1, col2, col3 = st.columns([1, 4, 1])
-with col1:
-    st.metric("Completado", f"{porcentaje_global:.1f}%")
-with col2:
-    st.progress(min(porcentaje_global / 100, 1.0))
-with col3:
-    st.metric("Productos", f"{productos_completados}/{len(df_plan['Producto MP'].unique()) if not df_plan.empty else 0}")
-st.caption(f"**{total_kg_real:.1f} kg** envasados de **{total_kg_plan:.1f} kg** planificados")
-st.divider()
-
-# ==================== VISTAS ====================
-# POR ESTO:
-if not df_plan.empty and "Producto MP" in df_plan.columns:
-    df_grouped = df_plan.groupby("Producto MP")
-else:
-    df_grouped = pd.DataFrame(columns=["Producto MP"]).groupby("Producto MP")
-
-if vista == "Dashboard":
-    for producto, group in df_grouped:
-        if st.session_state.busqueda_forzada and producto != st.session_state.busqueda_forzada:
-            continue
-        elif busqueda and busqueda.lower() not in producto.lower():
-            continue
-
-        stock_mp = group["Stock MP (kg)"].iloc[0] if not group.empty else 0
-        key_producto = producto.replace(" ", "_").replace(".", "")
-
-        with st.container(border=True):
-            col_title, col_status = st.columns([4, 1])
-            with col_title:
-                st.subheader(producto)
-                st.markdown(f"**Stock MP: {stock_mp} kg**", unsafe_allow_html=True)
-            with col_status:
-                producto_completado = st.checkbox("✅ Marcar producto como COMPLETO",
-                    value=all(progreso_actual.get(f"{key_producto}_{row['Formato']}", {}).get("completado", False) for _, row in group.iterrows()),
-                    key=f"chk_prod_{key_producto}")
-
-            for _, row in group.sort_values(by="Formato").iterrows():
-                formato = row["Formato"]
-                unidades_plan = int(row["Unidades a Envasar"])
-                key_formato = f"{key_producto}_{formato}"
-
-                if key_formato not in progreso_actual:
-                    progreso_actual[key_formato] = {"unidades_real": 0, "completado": False}
-
-                if key_formato not in st.session_state.cajas_asignadas:
-                    st.session_state.cajas_asignadas[key_formato] = "A1"
-
-                with st.container(border=True):
-                    st.markdown(f"**{formato}** → Plan: **{unidades_plan}** unidades")
-                    col_caja, col_num, col_status = st.columns([2, 3, 1])
-                    with col_caja:
-                        caja_seleccionada = st.selectbox(
-                            "📦 Caja destino",
-                            options=list(boxes_almacen.keys()),
-                            index=list(boxes_almacen.keys()).index(st.session_state.cajas_asignadas[key_formato]),
-                            key=f"caja_{key_formato}",
-                            label_visibility="collapsed"
-                        )
-                        st.session_state.cajas_asignadas[key_formato] = caja_seleccionada
-                    with col_num:
-                        unidades_real = st.number_input(
-                            "Unidades ya envasadas",
-                            min_value=0,
-                            value=progreso_actual[key_formato]["unidades_real"],
-                            step=1,
-                            key=f"num_{key_formato}",
-                            label_visibility="collapsed"
-                        )
-                        progreso_actual[key_formato]["unidades_real"] = unidades_real
-                    with col_status:
-                        auto_completado = unidades_real >= unidades_plan
-                        progreso_actual[key_formato]["completado"] = auto_completado
-                        if auto_completado:
-                            st.success("✅ Completado")
-                        else:
-                            st.write("")
-
-            total_plan = sum(int(row["Unidades a Envasar"]) for _, row in group.iterrows() if row["Unidades a Envasar"] > 0)
-            total_real = sum(progreso_actual.get(f"{key_producto}_{row['Formato']}", {}).get("unidades_real", 0) for _, row in group.iterrows())
-            progreso_general = min(total_real / total_plan, 1.0) if total_plan > 0 else 0
-            st.progress(progreso_general)
-            st.caption(f"{progreso_general*100:.0f}% completado del producto")
-
-            if st.button("Guardar registro", type="primary", use_container_width=True, key=f"btn_{key_producto}"):
-                movimientos = []
-                detalle_final = {}
-                hay_movimiento = False
-                for _, row in group.iterrows():
-                    key_formato = f"{key_producto}_{row['Formato']}"
-                    formato = row['Formato']
-                    nueva_cantidad = progreso_actual.get(key_formato, {}).get("unidades_real", 0)
-                    anterior_cantidad = st.session_state.progreso_anterior.get(key_formato, {}).get("unidades_real", 0)
-                    detalle_final[formato] = nueva_cantidad
-                    delta = nueva_cantidad - anterior_cantidad
-                    if delta != 0:
-                        hay_movimiento = True
-                        tipo = "más" if delta > 0 else "menos"
-                        cantidad = abs(delta)
-                        movimientos.append({"formato": formato, "tipo": tipo, "cantidad": int(cantidad)})
-                        if delta > 0:
-                            caja_destino = st.session_state.cajas_asignadas[key_formato]
-                            if producto not in boxes_almacen[caja_destino]:
-                                boxes_almacen[caja_destino][producto] = 0
-                            boxes_almacen[caja_destino][producto] += delta
-                            guardar_boxes(boxes_almacen)
-                if hay_movimiento:
-                    guardar_movimiento(st.session_state.username, producto, movimientos, detalle_final)
-                    st.success(f"✅ ¡Guardado! Se registraron {len(movimientos)} movimiento(s)")
-                else:
-                    st.warning("⚠️ No hubo cambios.")
-                st.session_state.progreso_anterior = copy.deepcopy(progreso_actual)
-                guardar_progreso(progreso_actual)
-                st.session_state.vista_seleccionada = "Lista de Prioridad"
-                st.session_state.busqueda_forzada = ""
+    if not hechos.empty:
+        st.markdown("#### ✅ Hechos hoy")
+        for idx, r in hechos.iterrows():
+            items = json.loads(r["Items"])
+            a, b, c, d = st.columns([1.1, 5.2, 3.2, 1.2])
+            a.markdown(f"✅ {r['Hora']}")
+            b.markdown(f"~~{r['Madre']} — {pc.texto_items(items)}~~")
+            c.caption(r["Resumen"])
+            if d.button("↩ Deshacer", key=f"un_{idx}", use_container_width=True):
+                deshacer(idx)
                 st.rerun()
 
-    guardar_progreso(progreso_actual)
 
-elif vista == "Lista de Prioridad":
-    st.subheader("📋 Lista de Prioridad (qué envasar primero)")
-    if df_plan.empty:
-        st.info("No hay plan cargado. Usa el generador en la barra lateral.")
+# ===================== Administración =====================
+def generar(stock_file, ventas_file):
+    prd = cargar_productos()
+    env2madre, madre_kg = pc.mapa_productos(prd)
+    stock_df, ventas_df = pc.leer_stock(stock_file), pc.leer_ventas(ventas_file)
+    cfg, _ = pc.sincronizar_config(leer(S_CFG, pc.COLS_CFG), env2madre, madre_kg)
+    guardar(S_CFG, cfg, pc.COLS_CFG)
+    filas, sin_mp, resumen = pc.generar_plan(stock_df, ventas_df, prd, cfg, parciales_dict(), HOY)
+
+    # snapshot de stock de materia prima (para órdenes manuales posteriores)
+    snap = stock_df[stock_df["Producto"].isin(madre_kg)][["Producto", "Cantidad Disponible"]].copy()
+    snap.columns = ["Producto", "Disponible"]; snap["Fecha"] = HOY.isoformat()
+    guardar(S_STK, snap, ["Producto", "Disponible", "Fecha"])
+    guardar(S_SINMP, pd.DataFrame(sin_mp, columns=["Madre", "Formatos", "Motivo", "Prioridad"]), ["Madre", "Formatos", "Motivo", "Prioridad"])
+
+    plan = leer_plan()
+    hoy_s = HOY.isoformat()
+    previo = plan[plan["Fecha"] == hoy_s]
+    resto = plan[plan["Fecha"] != hoy_s]
+    mantener = previo[(previo["Estado"] == "hecho") | (previo["Origen"].str.contains("manual"))].copy()
+    hechos_m = set(previo[previo["Estado"] == "hecho"]["Madre"])
+    man_m = set(mantener[mantener["Estado"] == "pendiente"]["Madre"])
+    nuevas = [f for f in filas if f["Madre"] not in hechos_m and f["Madre"] not in man_m]
+    df_n = pd.DataFrame(nuevas, columns=pc.COLS_PLAN)
+    df_n["Fecha"], df_n["Estado"] = hoy_s, "pendiente"
+    hoy_df = pd.concat([mantener, df_n], ignore_index=True)
+    hoy_df["_o"] = hoy_df["Estado"].map({"hecho": 2, "pendiente": 1}).fillna(1)
+    hoy_df["_p"] = hoy_df["Prioridad"].map({"URGENTE": 0, "QUIEBRE": 1, "BAJO": 2, "MANTENER": 3}).fillna(4)
+    hoy_df = hoy_df.sort_values(["_o", "_p"], kind="stable").drop(columns=["_o", "_p"]).reset_index(drop=True)
+    hoy_df["Orden"] = range(1, len(hoy_df) + 1)
+    # se guardan los últimos 30 días
+    resto = resto[resto["Fecha"] >= (pd.Timestamp(HOY) - pd.Timedelta(days=30)).date().isoformat()]
+    guardar(S_PLAN, pd.concat([resto, hoy_df], ignore_index=True)[pc.COLS_PLAN], pc.COLS_PLAN)
+    return resumen, sin_mp
+
+
+def agregar_orden(env, unidades, nota):
+    prd = cargar_productos()
+    env2madre, madre_kg = pc.mapa_productos(prd)
+    madre = env2madre[env][0]
+    plan = leer_plan()
+    hoy_s = HOY.isoformat()
+    m = (plan["Fecha"] == hoy_s) & (plan["Madre"] == madre) & (plan["Estado"] == "pendiente")
+    if m.any():
+        i = plan[m].index[0]
+        it = json.loads(plan.loc[i, "Items"]); it[env] = it.get(env, 0) + int(unidades)
+        plan.loc[i, ["Items", "Prioridad", "Origen"]] = [json.dumps(it, ensure_ascii=False), "URGENTE", "auto+manual"]
+        if nota:
+            plan.loc[i, "Nota"] = nota
     else:
-        prioridad_data = []
-        for producto, group in df_grouped:
-            if busqueda and busqueda.lower() not in producto.lower():
-                continue
-            stock_mp = group["Stock MP (kg)"].iloc[0]
-            kg_real_total = 0
-            coberturas = []
-            for _, row in group.iterrows():
-                key_formato = f"{producto.replace(' ', '_').replace('.', '')}_{row['Formato']}"
-                unidades_real = progreso_actual.get(key_formato, {}).get("unidades_real", 0)
-                if row["Unidades a Envasar"] > 0:
-                    kg_real_total += unidades_real * row["Kg Usados"] / row["Unidades a Envasar"]
-                coberturas.append(row["Cobertura (semanas)"])
-            avance = kg_real_total / stock_mp * 100 if stock_mp > 0 else 0
-            cobertura_promedio = sum(coberturas) / len(coberturas) if coberturas else 0
-            if cobertura_promedio < 2:
-                prioridad_emoji = "🔥🔥🔥🔥🔥"
-            elif cobertura_promedio < 4:
-                prioridad_emoji = "🔥🔥🔥🔥"
-            elif cobertura_promedio < 6:
-                prioridad_emoji = "🔥🔥🔥"
-            elif cobertura_promedio < 9:
-                prioridad_emoji = "🔥🔥"
-            else:
-                prioridad_emoji = "🔥"
-            prioridad_data.append({
-                "Prioridad": prioridad_emoji,
-                "Producto": producto,
-                "Stock MP (kg)": round(stock_mp, 1),
-                "Avance (%)": round(avance, 1),
-                "Cobertura Promedio": round(cobertura_promedio, 2),
-                "Kg Pendientes": round(stock_mp - kg_real_total, 1)
-            })
-        df_prioridad = pd.DataFrame(prioridad_data)
-        if not df_prioridad.empty:
-            df_prioridad = df_prioridad.sort_values(by=["Cobertura Promedio", "Kg Pendientes"], ascending=[True, False])
-            selected = st.dataframe(df_prioridad, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row")
-            if len(selected["selection"]["rows"]) > 0:
-                fila = selected["selection"]["rows"][0]
-                producto_seleccionado = df_prioridad.iloc[fila]["Producto"]
-                st.success(f"✅ Seleccionaste: **{producto_seleccionado}**")
-                if st.button("→ Ir al Dashboard y filtrar este producto", type="primary"):
-                    st.session_state.vista_seleccionada = "Dashboard"
-                    st.session_state.busqueda_forzada = producto_seleccionado
-                    st.rerun()
+        kgm = madre_kg.get(madre) or 0
+        fila = dict(Fecha=hoy_s, Prioridad="URGENTE", Madre=madre, Items=json.dumps({env: int(unidades)}, ensure_ascii=False),
+                    Kg_envase=kgm, Stock_kg=stock_mp_dict().get(madre, 0) * kgm, Origen="manual", Nota=nota, Estado="pendiente")
+        plan = pd.concat([plan, pd.DataFrame([fila])], ignore_index=True)[pc.COLS_PLAN]
+    # URGENTE al principio de los pendientes
+    plan["_h"] = (plan["Fecha"] == hoy_s)
+    plan["_u"] = plan["Prioridad"].map({"URGENTE": 0}).fillna(1)
+    plan["Orden"] = pd.to_numeric(plan["Orden"], errors="coerce").fillna(999)
+    plan = plan.sort_values(["Fecha", "_u", "Orden"], kind="stable").drop(columns=["_h", "_u"]).reset_index(drop=True)
+    for f, g in plan.groupby("Fecha"):
+        plan.loc[g.index, "Orden"] = range(1, len(g) + 1)
+    guardar(S_PLAN, plan, pc.COLS_PLAN)
 
-elif vista == "BOX warehouse":
-    st.subheader("📦 BOX Warehouse")
-    tab_ver, tab_modificar = st.tabs(["📋 Ver Contenido", "✏️ Modificar Cajas"])
-    with tab_ver:
-        busqueda_box = st.text_input("🔎 Buscar producto", placeholder="Nombre del producto...", key="busqueda_box")
-        if busqueda_box:
-            resultados = []
-            for caja, contenido in boxes_almacen.items():
-                for producto, unidades in contenido.items():
-                    if busqueda_box.lower() in producto.lower():
-                        resultados.append({"Caja": caja, "Producto": producto, "Unidades": unidades})
-            if resultados:
-                st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
-            else:
-                st.warning("No se encontró el producto en ninguna caja.")
-        else:
-            st.write("**Contenido de las cajas:**")
-            cols = st.columns(4)
-            for i, (caja, contenido) in enumerate(boxes_almacen.items()):
-                with cols[i % 4]:
-                    with st.container(border=True):
-                        st.markdown(f"**{caja}**")
-                        if contenido:
-                            for producto, unidades in contenido.items():
-                                nombre_limpio = producto.split(" Saco ")[0].strip()
-                                st.markdown(f"**{nombre_limpio}**<br><small>{unidades} uds</small>", unsafe_allow_html=True)
-                        else:
-                            st.caption("Vacía")
-    with tab_modificar:
-        st.write("**Modificar contenido de cajas**")
-        caja_seleccionada = st.selectbox("Seleccionar caja", options=list(boxes_almacen.keys()), key="mod_caja")
-        if caja_seleccionada in boxes_almacen:
-            contenido = boxes_almacen[caja_seleccionada]
-            nuevo_contenido = dict(contenido)
-            if contenido:
-                for producto, unidades in list(contenido.items()):
-                    nueva_unidad = st.number_input(f"{producto}", value=unidades, step=1, min_value=0, key=f"mod_unid_{caja_seleccionada}_{producto}")
-                    nuevo_contenido[producto] = nueva_unidad
-            else:
-                st.caption("Caja vacía")
-            if st.button("Guardar cambios", type="primary", use_container_width=True):
-                boxes_almacen[caja_seleccionada] = {p: u for p, u in nuevo_contenido.items() if u > 0}
-                guardar_boxes(boxes_almacen)
-                st.success("✅ Cambios guardados")
-                st.rerun()
 
-else:  # Gráfico Diario
-    st.subheader("📈 Progreso Diario de Producción")
-    if historial:
-        df_hist = pd.DataFrame(list(historial.items()), columns=["Fecha", "Unidades Envasadas"])
-        df_hist["Fecha"] = pd.to_datetime(df_hist["Fecha"])
-        df_hist = df_hist.sort_values("Fecha")
-        st.line_chart(df_hist.set_index("Fecha")["Unidades Envasadas"], use_container_width=True)
+def vista_admin():
+    st.markdown("#### 1️⃣ Subir reportes y generar el plan de hoy")
+    c1, c2 = st.columns(2)
+    f_stock = c1.file_uploader("Reporte de **stock actual** (Bsale, .xlsx)", type=["xlsx"], key="up_stock")
+    f_vta = c2.file_uploader("Reporte de **detalle de ventas** (últimos ~30 días, .xlsx)", type=["xlsx"], key="up_vta")
+    if st.button("⚙️ Generar plan de hoy", type="primary", disabled=not (f_stock and f_vta)):
+        with st.spinner("Calculando plan..."):
+            resumen, sin_mp = generar(f_stock, f_vta)
+        st.success(f"Plan generado: {resumen['en_plan']} productos madre · {resumen['lineas']} formatos · "
+                   f"{resumen['unidades']} unidades (capacidad {resumen['cap_prod']} formatos / {resumen['cap_unid']} unidades).")
+        if resumen["omitidos_por_capacidad"]:
+            st.info(f"{resumen['omitidos_por_capacidad']} productos quedaron para mañana por capacidad.")
+        st.rerun() if False else None
+    st.caption("Si ya hay cosas marcadas como hechas hoy, se conservan. Las órdenes manuales también.")
+
+    st.markdown("#### 2️⃣ Agregar una orden / dar prioridad")
+    env2madre, _ = mapa()
+    with st.form("form_orden", clear_on_submit=True):
+        a, b, c = st.columns([4, 1.2, 3])
+        env = a.selectbox("Formato a envasar", [""] + sorted(env2madre), index=0)
+        un = b.number_input("Unidades", min_value=1, value=10, step=1)
+        nota = c.text_input("Nota (opcional)")
+        if st.form_submit_button("➕ Agregar al plan de hoy (queda como URGENTE)") and env:
+            agregar_orden(env, un, nota)
+            st.success(f"Agregado: {un} × {env}")
+
+    st.markdown("#### 3️⃣ Cajas / sacos / bolsas abiertos (parciales)")
+    st.caption("Lo que sobra de un envase abierto. Se actualiza solo con cada ✔ Listo; aquí puedes corregirlo a mano.")
+    parc = leer(S_PARC, pc.COLS_PARC)
+    parc["Kg"] = pd.to_numeric(parc["Kg"], errors="coerce")
+    _, madre_kg = mapa()
+    ed = st.data_editor(parc[["Madre", "Kg", "Nota"]], num_rows="dynamic", use_container_width=True, key="ed_parc",
+                        column_config={"Madre": st.column_config.SelectboxColumn("Producto madre", options=sorted(madre_kg), required=True),
+                                       "Kg": st.column_config.NumberColumn("Kg restantes", min_value=0.0, format="%.2f")})
+    if st.button("💾 Guardar parciales"):
+        dic = {r["Madre"]: float(r["Kg"]) for _, r in ed.iterrows() if r["Madre"] and pd.notna(r["Kg"])}
+        guardar_parciales(dic)
+        st.success("Parciales guardados.")
+
+    st.markdown("#### 4️⃣ Sin materia prima en bodega (para Compras)")
+    s = leer(S_SINMP, ["Madre", "Formatos", "Motivo", "Prioridad"])
+    if s.empty:
+        st.caption("Sin datos aún.")
     else:
-        st.info("Aún no hay datos.")
+        st.dataframe(s.sort_values("Prioridad"), use_container_width=True, hide_index=True)
 
-st.caption("Desarrollado con ❤️ para La Trilla • Versión Google Sheets 1.6 - Lógica 100% original del código de 602 líneas")
+    st.markdown("#### 5️⃣ Quitar órdenes pendientes de hoy")
+    plan = leer_plan()
+    pend = plan[(plan["Fecha"] == HOY.isoformat()) & (plan["Estado"] == "pendiente")]
+    quitar = st.multiselect("Selecciona", list(pend["Madre"]))
+    if st.button("🗑 Quitar seleccionadas") and quitar:
+        guardar(S_PLAN, plan.drop(pend[pend["Madre"].isin(quitar)].index), pc.COLS_PLAN)
+        st.success("Quitadas."); st.rerun()
+
+
+# ===================== Configuración =====================
+def vista_config():
+    prd = cargar_productos()
+    env2madre, madre_kg = pc.mapa_productos(prd)
+    cfg = leer(S_CFG, pc.COLS_CFG)
+    cfg, nuevos = pc.sincronizar_config(cfg, env2madre, madre_kg)
+    if nuevos:
+        guardar(S_CFG, cfg, pc.COLS_CFG)
+        st.info(f"Se agregaron {nuevos} filas nuevas desde la hoja 'productos'. Lo ya configurado se mantiene.")
+    if st.button("🔄 Volver a leer la hoja 'productos'"):
+        cargar_productos.clear(); st.rerun()
+
+    with st.expander("⚙️ Parámetros generales", expanded=False):
+        pr = cfg[cfg["Tipo"] == "param"][["Producto", "Valor"]].copy()
+        pr["Valor"] = pd.to_numeric(pr["Valor"], errors="coerce")
+        ed = st.data_editor(pr, hide_index=True, use_container_width=True, disabled=["Producto"], key="ed_params")
+        if st.button("💾 Guardar parámetros"):
+            for _, r in ed.iterrows():
+                cfg.loc[(cfg["Tipo"] == "param") & (cfg["Producto"] == r["Producto"]), "Valor"] = r["Valor"]
+            guardar(S_CFG, cfg, pc.COLS_CFG); st.success("Guardado.")
+
+    modo = st.radio("Configurar por", ["Producto madre (días de cobertura, día de la semana)",
+                                        "Formato envasado (mantener cantidad / nunca envasar)"], horizontal=True)
+    buscar = st.text_input("Buscar producto", placeholder="ej: harina tostada")
+    tipo = "madre" if modo.startswith("Producto") else "formato"
+    sub = cfg[cfg["Tipo"] == tipo].copy()
+    if buscar.strip():
+        sub = sub[sub["Producto"].str.contains(buscar.strip(), case=False, na=False)].head(150)
+    else:
+        sub = sub[(sub[["Dias_cobertura", "Dia_semana", "Min_unidades"]].astype(str).apply(lambda s: s.str.strip() != "").any(axis=1)) if tipo == "madre"
+                  else (sub[["Mantener_cant", "Nunca_envasar"]].astype(str).apply(lambda s: s.str.strip() != "").any(axis=1))]
+        st.caption("Mostrando solo los ya configurados. Escribe arriba para buscar y configurar otros.")
+    if tipo == "madre":
+        v = sub[["Producto", "Dias_cobertura", "Dia_semana", "Min_unidades"]].copy()
+        v["Dias_cobertura"] = pd.to_numeric(v["Dias_cobertura"], errors="coerce")
+        v["Min_unidades"] = pd.to_numeric(v["Min_unidades"], errors="coerce")
+        cc = {"Dias_cobertura": st.column_config.NumberColumn("Envasar para (días)", min_value=0, help="Vacío = automático según rotación"),
+              "Dia_semana": st.column_config.SelectboxColumn("Solo este día", options=[""] + pc.DIAS, help="Vacío = cualquier día"),
+              "Min_unidades": st.column_config.NumberColumn("Mínimo por tanda (unid.)", min_value=0)}
+    else:
+        v = sub[["Producto", "Mantener_cant", "Nunca_envasar"]].copy()
+        v["Mantener_cant"] = pd.to_numeric(v["Mantener_cant"], errors="coerce")
+        v["Nunca_envasar"] = v["Nunca_envasar"].map(pc._bool)
+        cc = {"Mantener_cant": st.column_config.NumberColumn("Siempre mantener (unid.)", min_value=0, help="Cantidad manual 'por si acaso'"),
+              "Nunca_envasar": st.column_config.CheckboxColumn("Nunca envasar")}
+    ed = st.data_editor(v, hide_index=True, use_container_width=True, disabled=["Producto"], column_config=cc, key=f"ed_cfg_{tipo}")
+    if st.button("💾 Guardar cambios", type="primary", key=f"sv_{tipo}"):
+        for _, r in ed.iterrows():
+            m = (cfg["Tipo"] == tipo) & (cfg["Producto"] == r["Producto"])
+            for col in ed.columns[1:]:
+                val = r[col]
+                cfg.loc[m, col] = "TRUE" if (col == "Nunca_envasar" and bool(val)) else ("" if (pd.isna(val) or val is False) else val)
+        guardar(S_CFG, cfg, pc.COLS_CFG)
+        st.success("Configuración guardada.")
+
+
+# ===================== Pantalla =====================
+st.title("🏭 Producción / Envasado")
+if ES_ADMIN:
+    t1, t2, t3 = st.tabs(["📋 Plan del día", "🔐 Administración", "⚙️ Configuración"])
+    with t1: vista_plan()
+    with t2: vista_admin()
+    with t3: vista_config()
+else:
+    vista_plan()
+    st.caption("Administración y configuración: activa el Modo Administrador en la barra lateral.")
