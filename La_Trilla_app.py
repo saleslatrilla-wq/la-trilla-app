@@ -53,12 +53,17 @@ if "global_logged_in" not in st.session_state:
     st.session_state.global_logged_in = False
 
 if not st.session_state.global_logged_in:
-    st.markdown("<style>div[data-testid='stImage']{display:flex;justify-content:center}</style>", unsafe_allow_html=True)
-    # Logo (550 px, centrado)
+    # Logo (825 px, centrado)
     try:
-        st.image("LOGO Blanco sin Fondo.png", width=550)
-    except:
-        st.markdown("### 🌾 La Trilla")
+        import base64
+        with open("LOGO Blanco sin Fondo.png", "rb") as _f:
+            _b64 = base64.b64encode(_f.read()).decode()
+        st.markdown(
+            f'<div style="text-align:center"><img src="data:image/png;base64,{_b64}" '
+            f'style="width:825px;max-width:95%;height:auto;display:block;margin:0 auto;"></div>',
+            unsafe_allow_html=True)
+    except Exception:
+        st.markdown("<h3 style='text-align:center'>🌾 La Trilla</h3>", unsafe_allow_html=True)
 
     col1, col2, col3 = st.columns([3, 2, 3])
     with col2:
