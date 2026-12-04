@@ -32,16 +32,31 @@ def leer(nombre, cols=None):
     return df
 
 
-def guardar(nombre, df, cols=None):
-    cols = cols or list(df.columns)
+def _ws(nombre, ncols=14):
     try:
-        ws = spreadsheet.worksheet(nombre)
+        return spreadsheet.worksheet(nombre)
     except Exception:
-        ws = spreadsheet.add_worksheet(title=nombre, rows="2000", cols=str(max(10, len(cols))))
-    ws.clear()
-    vals = [cols] + [["" if (x is None or (isinstance(x, float) and pd.isna(x))) else str(x) for x in row]
-                     for row in df.reindex(columns=cols).values.tolist()]
+        return spreadsheet.add_worksheet(title=nombre, rows="2000", cols=str(max(10, ncols)))
+
+
+def _vals(df, cols):
+    return [["" if (x is None or (isinstance(x, float) and pd.isna(x))) else str(x) for x in row]
+            for row in df.reindex(columns=cols).values.tolist()]
+
+
+def guardar(nombre, df, cols=None):
+    """Escribe la tabla completa sin vaciar la hoja antes (así una lectura simultánea nunca la ve vacía)."""
+    from gspread.utils import rowcol_to_a1
+    cols = cols or list(df.columns)
+    ws = _ws(nombre, len(cols))
+    try:
+        prev = len(ws.col_values(1))
+    except Exception:
+        prev = 0
+    vals = [cols] + _vals(df, cols)
     ws.update(vals)
+    if prev > len(vals):
+        ws.batch_clear([f"A{len(vals) + 1}:{rowcol_to_a1(prev, len(cols))}"])
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -66,6 +81,24 @@ def guardar_parciales(dic, nota=""):
     guardar(S_PARC, df, pc.COLS_PARC)
 
 
+def set_parcial(madre, kg):
+    """Actualiza solo la fila de ese producto en la hoja de parciales."""
+    ws = _ws(S_PARC, 4)
+    d = leer(S_PARC, pc.COLS_PARC)
+    ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    hit = d.index[d["Madre"] == madre].tolist()
+    if not len(d.columns) or (d.empty and not ws.get_all_values()):
+        ws.update([pc.COLS_PARC])
+    if hit:
+        fila = hit[0] + 2
+        if kg > 1e-6:
+            ws.update(range_name=f"A{fila}:D{fila}", values=[[madre, str(round(kg, 3)), d.loc[hit[0], "Nota"], ahora]])
+        else:
+            ws.delete_rows(fila)
+    elif kg > 1e-6:
+        ws.append_row([madre, str(round(kg, 3)), "", ahora])
+
+
 def leer_plan():
     return leer(S_PLAN, pc.COLS_PLAN)
 
@@ -76,30 +109,44 @@ def stock_mp_dict():
 
 
 # ===================== Registro de un ✔ Listo / deshacer =====================
-def marcar_listo(idx):
+def _buscar(plan, fecha, madre, estado):
+    m = (plan["Fecha"] == fecha) & (plan["Madre"] == madre) & (plan["Estado"] == estado)
+    return plan[m].index[0] if m.any() else None
+
+
+def _guardar_fila(plan, i):
+    fila = i + 2          # +1 encabezado, +1 porque Sheets parte en 1
+    _ws(S_PLAN, len(pc.COLS_PLAN)).update(range_name=f"A{fila}:N{fila}", values=_vals(plan.loc[[i]], pc.COLS_PLAN))
+
+
+def marcar_listo(fecha, madre):
     plan = leer_plan()
+    i = _buscar(plan, fecha, madre, "pendiente")
+    if i is None:
+        st.toast("Ese producto ya estaba marcado (o el plan cambió). Se actualizó la vista.")
+        return
     parc = parciales_dict()
-    r = plan.loc[idx]
+    r = plan.loc[i]
     items = json.loads(r["Items"])
     env2madre, _ = mapa()
-    kgm, stock_kg = pc._num(r["Kg_envase"]), pc._num(r["Stock_kg"])
-    p = parc.get(r["Madre"], 0.0)
-    texto, n, pa, falta = pc.material(r["Madre"], kgm, pc.kg_items(items, env2madre), p, stock_kg)
-    plan.loc[idx, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = \
+    p = parc.get(madre, 0.0)
+    texto, n, pa, falta = pc.material(madre, pc._num(r["Kg_envase"]), pc.kg_items(items, env2madre), p, pc._num(r["Stock_kg"]))
+    plan.loc[i, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = \
         ["hecho", datetime.now(TZ).strftime("%H:%M"), str(round(p, 3)), str(round(pa, 3)), texto]
-    parc[r["Madre"]] = pa
-    guardar(S_PLAN, plan, pc.COLS_PLAN)          # se guarda en el mismo momento
-    guardar_parciales(parc)
+    _guardar_fila(plan, i)             # se guarda en el mismo momento, solo esa fila
+    set_parcial(madre, pa)
 
 
-def deshacer(idx):
+def deshacer(fecha, madre):
     plan = leer_plan()
-    parc = parciales_dict()
-    r = plan.loc[idx]
-    parc[r["Madre"]] = pc._num(r["Parcial_antes"])
-    plan.loc[idx, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = ["pendiente", "", "", "", ""]
-    guardar(S_PLAN, plan, pc.COLS_PLAN)
-    guardar_parciales(parc)
+    i = _buscar(plan, fecha, madre, "hecho")
+    if i is None:
+        st.toast("Ese producto ya no estaba marcado como hecho.")
+        return
+    antes = pc._num(plan.loc[i, "Parcial_antes"])
+    plan.loc[i, ["Estado", "Hora", "Parcial_antes", "Parcial_despues", "Resumen"]] = ["pendiente", "", "", "", ""]
+    _guardar_fila(plan, i)
+    set_parcial(madre, antes)
 
 
 COLOR = {"URGENTE": "🟣", "QUIEBRE": "🔴", "BAJO": "🟠", "MANTENER": "🟡"}
@@ -142,8 +189,8 @@ def vista_plan():
                        f"{' · ' + r['Nota'] if r['Nota'] else ''}</span>", unsafe_allow_html=True)
             b.markdown("  \n".join(f"**{int(u)}** × {pc.formato_corto(e)}" for e, u in items.items()))
             c.markdown(f"📦 {texto}" + (f"  \n⚠️ faltan {pc.fmt(falta)} kg de materia prima" if falta > 0 else ""))
-            if d.button("✔ Listo", key=f"ok_{idx}", use_container_width=True, type="primary"):
-                marcar_listo(idx)
+            if d.button("✔ Listo", key=f"ok_{r['Fecha']}_{r['Madre']}", use_container_width=True, type="primary"):
+                marcar_listo(r["Fecha"], r["Madre"])
                 st.rerun()
 
     if not hechos.empty:
@@ -154,8 +201,8 @@ def vista_plan():
             a.caption(r["Hora"])
             b.markdown(f"~~{r['Madre']} — {pc.texto_items(items)}~~  <span style='font-size:0.8rem;opacity:.6'>{r['Resumen']}</span>",
                        unsafe_allow_html=True)
-            if c.button("↩ Deshacer", key=f"un_{idx}", use_container_width=True):
-                deshacer(idx)
+            if c.button("↩ Deshacer", key=f"un_{r['Fecha']}_{r['Madre']}", use_container_width=True):
+                deshacer(r["Fecha"], r["Madre"])
                 st.rerun()
 
 
