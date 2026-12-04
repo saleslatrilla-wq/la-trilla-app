@@ -2,6 +2,8 @@ import streamlit as st
 from pathlib import Path
 
 st.set_page_config(
+    page_title="La Trilla APP",
+    layout="wide",
     page_icon="🥜"
 )
 
