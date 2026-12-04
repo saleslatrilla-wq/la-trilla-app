@@ -15,12 +15,63 @@ S_PLAN, S_PARC, S_CFG, S_STK, S_SINMP = "produccion_plan", "produccion_parciales
 
 
 # ===================== Google Sheets =====================
-def leer(nombre, cols=None):
+import time
+import gspread
+from gspread.exceptions import APIError, WorksheetNotFound
+from gspread.utils import rowcol_to_a1
+
+
+def _retry(fn):
+    """Reintenta si Google responde ocupado (límite de uso). Si sigue fallando, lanza el error: NUNCA devuelve 'vacío'."""
+    for i in range(4):
+        try:
+            return fn()
+        except WorksheetNotFound:
+            raise
+        except (APIError, ConnectionError, TimeoutError):
+            if i == 3:
+                raise
+            time.sleep(1.5 * 2 ** i)
+
+
+@st.cache_resource
+def _wsmap():
+    return {}
+
+
+def _hoja(nombre):
+    """Hoja ya abierta (se guarda para no volver a consultar los metadatos en cada lectura)."""
+    m = _wsmap()
+    if nombre not in m:
+        m[nombre] = _retry(lambda: spreadsheet.worksheet(nombre))
+    return m[nombre]
+
+
+def _ws(nombre, ncols=14):
     try:
-        ws = spreadsheet.worksheet(nombre)
-        v = ws.get_all_values()
-    except Exception:
-        v = []
+        return _hoja(nombre)
+    except WorksheetNotFound:
+        ws = _retry(lambda: spreadsheet.add_worksheet(title=nombre, rows="2000", cols=str(max(10, ncols))))
+        _wsmap()[nombre] = ws
+        return ws
+
+
+def _leer_valores(nombre):
+    try:
+        return _retry(_hoja(nombre).get_all_values)
+    except WorksheetNotFound:
+        _wsmap().pop(nombre, None)
+        return []
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _leer_cache(nombre):
+    return _leer_valores(nombre)
+
+
+def leer(nombre, cols=None, fresco=True):
+    """fresco=True: lee directo (para guardar cambios). fresco=False: puede usar la lectura de hace <20 s (para mostrar)."""
+    v = _leer_valores(nombre) if fresco else _leer_cache(nombre)
     if not v:
         return pd.DataFrame(columns=cols or [])
     df = pd.DataFrame(v[1:], columns=v[0]).astype(object)
@@ -32,13 +83,6 @@ def leer(nombre, cols=None):
     return df
 
 
-def _ws(nombre, ncols=14):
-    try:
-        return spreadsheet.worksheet(nombre)
-    except Exception:
-        return spreadsheet.add_worksheet(title=nombre, rows="2000", cols=str(max(10, ncols)))
-
-
 def _vals(df, cols):
     return [["" if (x is None or (isinstance(x, float) and pd.isna(x))) else str(x) for x in row]
             for row in df.reindex(columns=cols).values.tolist()]
@@ -46,17 +90,14 @@ def _vals(df, cols):
 
 def guardar(nombre, df, cols=None):
     """Escribe la tabla completa sin vaciar la hoja antes (así una lectura simultánea nunca la ve vacía)."""
-    from gspread.utils import rowcol_to_a1
     cols = cols or list(df.columns)
     ws = _ws(nombre, len(cols))
-    try:
-        prev = len(ws.col_values(1))
-    except Exception:
-        prev = 0
+    prev = len(_retry(lambda: ws.col_values(1)))
     vals = [cols] + _vals(df, cols)
-    ws.update(vals)
+    _retry(lambda: ws.update(vals))
     if prev > len(vals):
-        ws.batch_clear([f"A{len(vals) + 1}:{rowcol_to_a1(prev, len(cols))}"])
+        _retry(lambda: ws.batch_clear([f"A{len(vals) + 1}:{rowcol_to_a1(prev, len(cols))}"]))
+    _leer_cache.clear()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -68,8 +109,8 @@ def mapa():
     return pc.mapa_productos(cargar_productos())
 
 
-def parciales_dict():
-    d = leer(S_PARC, pc.COLS_PARC)
+def parciales_dict(fresco=True):
+    d = leer(S_PARC, pc.COLS_PARC, fresco)
     return {r["Madre"]: pc._num(r["Kg"]) for _, r in d.iterrows() if r["Madre"] and pc._num(r["Kg"]) > 0}
 
 
@@ -84,23 +125,26 @@ def guardar_parciales(dic, nota=""):
 def set_parcial(madre, kg):
     """Actualiza solo la fila de ese producto en la hoja de parciales."""
     ws = _ws(S_PARC, 4)
-    d = leer(S_PARC, pc.COLS_PARC)
+    v = _leer_valores(S_PARC)
+    if not v:
+        _retry(lambda: ws.update([pc.COLS_PARC]))
+        v = [pc.COLS_PARC]
     ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
-    hit = d.index[d["Madre"] == madre].tolist()
-    if not len(d.columns) or (d.empty and not ws.get_all_values()):
-        ws.update([pc.COLS_PARC])
+    hit = [k for k, r in enumerate(v[1:], start=2) if r and r[0] == madre]
     if hit:
-        fila = hit[0] + 2
+        fila = hit[0]
         if kg > 1e-6:
-            ws.update(range_name=f"A{fila}:D{fila}", values=[[madre, str(round(kg, 3)), d.loc[hit[0], "Nota"], ahora]])
+            nota = v[fila - 1][2] if len(v[fila - 1]) > 2 else ""
+            _retry(lambda: ws.update(range_name=f"A{fila}:D{fila}", values=[[madre, str(round(kg, 3)), nota, ahora]]))
         else:
-            ws.delete_rows(fila)
+            _retry(lambda: ws.delete_rows(fila))
     elif kg > 1e-6:
-        ws.append_row([madre, str(round(kg, 3)), "", ahora])
+        _retry(lambda: ws.append_row([madre, str(round(kg, 3)), "", ahora]))
+    _leer_cache.clear()
 
 
-def leer_plan():
-    return leer(S_PLAN, pc.COLS_PLAN)
+def leer_plan(fresco=True):
+    return leer(S_PLAN, pc.COLS_PLAN, fresco)
 
 
 def stock_mp_dict():
@@ -116,7 +160,9 @@ def _buscar(plan, fecha, madre, estado):
 
 def _guardar_fila(plan, i):
     fila = i + 2          # +1 encabezado, +1 porque Sheets parte en 1
-    _ws(S_PLAN, len(pc.COLS_PLAN)).update(range_name=f"A{fila}:N{fila}", values=_vals(plan.loc[[i]], pc.COLS_PLAN))
+    ws = _ws(S_PLAN, len(pc.COLS_PLAN))
+    _retry(lambda: ws.update(range_name=f"A{fila}:N{fila}", values=_vals(plan.loc[[i]], pc.COLS_PLAN)))
+    _leer_cache.clear()
 
 
 def marcar_listo(fecha, madre):
@@ -160,7 +206,7 @@ def vista_plan():
                 "button[kind='primary']:hover,[data-testid='stBaseButton-primary']:hover{background-color:#237a46;border-color:#237a46;color:#fff}"
                 "button[kind='primary']:active,[data-testid='stBaseButton-primary']:active{background-color:#1c6339;border-color:#1c6339;color:#fff}"
                 "</style>", unsafe_allow_html=True)
-    plan = leer_plan()
+    plan = leer_plan(fresco=False)
     if plan.empty:
         st.info("Aún no hay plan. El administrador debe subir los reportes y generar el plan del día.")
         return
@@ -173,7 +219,7 @@ def vista_plan():
     plan = plan[plan["Estado"].isin(["pendiente", "hecho"])]
     pend, hechos = plan[plan["Estado"] == "pendiente"], plan[plan["Estado"] == "hecho"]
     env2madre, _ = mapa()
-    parc = parciales_dict()
+    parc = parciales_dict(fresco=False)
 
     un = lambda df: sum(sum(int(pc._num(u)) for u in json.loads(x).values()) for x in df["Items"])
     tot_p, tot_u = len(plan), un(plan)
@@ -223,7 +269,7 @@ def vista_plan():
 def vista_parciales():
     st.markdown("##### 📦 Cajas, sacos y bolsas abiertos")
     st.caption("Lo que ya está abierto y sobró. Úsenlo primero antes de abrir uno nuevo.")
-    d = leer(S_PARC, pc.COLS_PARC)
+    d = leer(S_PARC, pc.COLS_PARC, fresco=False)
     d["Kg"] = pd.to_numeric(d["Kg"], errors="coerce")
     d = d[d["Kg"] > 0].sort_values("Madre")
     if d.empty:
@@ -341,7 +387,7 @@ def vista_admin():
         st.success("Parciales guardados.")
 
     st.markdown("#### 4️⃣ Sin materia prima en bodega (para Compras)")
-    s = leer(S_SINMP, ["Madre", "Formatos", "Motivo", "Prioridad"])
+    s = leer(S_SINMP, ["Madre", "Formatos", "Motivo", "Prioridad"], fresco=False)
     if s.empty:
         st.caption("Sin datos aún.")
     else:
@@ -414,16 +460,17 @@ def vista_config():
 
 # ===================== Pantalla =====================
 st.title("🏭 Producción / Envasado")
-nombres = ["📋 Plan del día", "📦 Abiertos"] + (["🔐 Administración", "⚙️ Configuración"] if ES_ADMIN else [])
-tabs = st.tabs(nombres)
-with tabs[0]:
-    vista_plan()
-with tabs[1]:
-    vista_parciales()
+VISTAS = {"📋 Plan del día": vista_plan, "📦 Abiertos": vista_parciales}
 if ES_ADMIN:
-    with tabs[2]:
-        vista_admin()
-    with tabs[3]:
-        vista_config()
-else:
+    VISTAS.update({"🔐 Administración": vista_admin, "⚙️ Configuración": vista_config})
+# Solo se ejecuta la vista elegida (con pestañas se ejecutaban todas en cada clic y se agotaba el límite de Google).
+elegida = st.segmented_control("Sección", list(VISTAS), default="📋 Plan del día", key="prod_vista", label_visibility="collapsed")
+if elegida not in VISTAS:
+    elegida = "📋 Plan del día"
+try:
+    VISTAS[elegida]()
+except APIError:
+    st.error("⏳ Google Sheets está ocupado en este momento (límite de uso). Espera 1 minuto y vuelve a intentar. "
+             "No se perdió ni se modificó nada.")
+if not ES_ADMIN:
     st.caption("Administración y configuración: activa el Modo Administrador en la barra lateral.")
