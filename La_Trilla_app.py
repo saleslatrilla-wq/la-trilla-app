@@ -88,7 +88,7 @@ try:
 except:
     st.sidebar.markdown("### 🌾 La Trilla")
 
-st.sidebar.markdown("#### Sistema Integral")
+st.sidebar.markdown("#### ")
 st.sidebar.markdown("---")
 
 modulo = st.sidebar.selectbox(
