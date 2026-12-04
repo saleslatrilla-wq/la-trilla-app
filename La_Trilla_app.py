@@ -53,11 +53,11 @@ if "global_logged_in" not in st.session_state:
     st.session_state.global_logged_in = False
 
 if not st.session_state.global_logged_in:
-    col1, col2, col3 = st.columns([1, 2, 1])
+    col1, col2, col3 = st.columns([3, 2, 3])
     with col2:
         # Imagen con manejo de error
         try:
-            st.image("LOGO Blanco sin Fondo.png", use_container_width=True)
+            st.image("LOGO Blanco sin Fondo.png", width=220)
         except:
             st.markdown("### 🌾 La Trilla")
         
