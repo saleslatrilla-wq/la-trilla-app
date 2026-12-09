@@ -1316,7 +1316,8 @@ def _plan_panel():
                               unsafe_allow_html=True)
                 c[3].write(int(o["Bultos"]))
                 c[4].write("$" + _num(o["Total Neto"]))
-                c[5].write("—" if o["Dif %"] < 0.5 else f"+{o['Dif %']:.0f}%")
+                _dif_kg = (float(o["Precio Neto Kg"]) / float(pmin) - 1.0) * 100.0 if float(pmin) > 0 else 0.0      # sólo precio por kg/uni., no cantidad
+                c[5].write("—" if _dif_kg < 0.5 else f"+{_dif_kg:.0f}%")
                 c[6].button("Elegir", key=f"el_{cur}_{i}", on_click=_cb_elegir, args=(cur, o["Proveedor"], o["Formato"], sig),
                             type="primary" if es_sel else "secondary", use_container_width=True,
                             help="Elegir este proveedor y pasar al siguiente producto")
