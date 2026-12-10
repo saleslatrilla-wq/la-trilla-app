@@ -4,6 +4,7 @@ from io import BytesIO
 import re
 import math
 import time
+from datetime import datetime
 from gspread.exceptions import APIError, WorksheetNotFound
 from gspread.utils import rowcol_to_a1
 
@@ -275,6 +276,66 @@ def calcular_redondeo(precio_bruto, costo_total, comision_pct, margen_objetivo=4
                 candidato = precio_bruto + (50 - resto)
 
     return int(candidato)
+
+# ==================== ENVÍO DIRECTO A LISTA DE PRECIOS ====================
+HIST_COLS = ["lote", "fecha_llegada", "fecha_recepcion", "productos_json"]
+DET_COLS_LP = ["Producto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado", "Margen Real",
+               "Utilidad Neta", "IVA", "Costos de Venta", "Precio Venta Neto", "Bruto sin redondeo"]
+DET_ALL = ["lote", "fecha_llegada", "fecha_recepcion", "N°", "Productos", "Precio Venta Bruto", "Precio KG"] + DET_COLS_LP
+
+def _leer_texto(sheet_name, cols):
+    """Lee una hoja como texto. Si no existe, devuelve una tabla vacía (sin crearla)."""
+    try:
+        ws = _retry(spreadsheet.worksheet, sheet_name)
+    except WorksheetNotFound:
+        return pd.DataFrame(columns=cols)
+    vals = _retry(ws.get_all_values)
+    d = pd.DataFrame(vals[1:], columns=vals[0]) if len(vals) >= 2 else pd.DataFrame(columns=cols)
+    for c in cols:
+        if c not in d.columns:
+            d[c] = ""
+    return d
+
+def enviar_a_lista_precios(df_precios, fecha_llegada):
+    """Registra el lote en 'historial_precios' (lo que ve Lista de Precios) y su detalle completo en 'historial_detalle'."""
+    import json
+    d = df_precios.rename(columns={"Precio Venta Bruto": "Bruto sin redondeo"}).rename(
+        columns={"Subproducto": "Productos", "Redondeo": "Precio Venta Bruto"})
+    ok = (d["Precio Venta Bruto"].astype(str).str.strip() != "") & (d["Precio KG"].astype(str).str.strip() != "")
+    d = d[ok].reset_index(drop=True)
+    if d.empty:
+        raise ValueError("no hay productos con precio de venta calculado (revisa que tengan margen configurado).")
+    d["N°"] = pd.to_numeric(d["N°"], errors="coerce").fillna(0).astype(int)
+    lote = str(d["Lote"].iloc[0]).strip()
+    fl = fecha_llegada.strftime("%Y-%m-%d")
+    fr = datetime.now().strftime("%Y-%m-%d")
+
+    # Primero se lee todo (si algo falla aquí, no se ha modificado nada)
+    hist = _leer_texto("historial_precios", HIST_COLS)[HIST_COLS]
+    det = _leer_texto("historial_detalle", DET_ALL)[DET_ALL]
+    existia = bool((hist["lote"].astype(str).str.strip() == lote).any())
+
+    prods = [{"N°": int(r["N°"]), "Productos": str(r["Productos"]), "Precio Venta Bruto": str(r["Precio Venta Bruto"]),
+              "Precio KG": str(r["Precio KG"])} for _, r in d.iterrows()]
+    nuevo_h = pd.DataFrame([{"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr,
+                             "productos_json": json.dumps(prods, ensure_ascii=False)}])
+    hist = pd.concat([hist[hist["lote"].astype(str).str.strip() != lote], nuevo_h], ignore_index=True)
+    save_df(hist, "historial_precios")
+
+    nuevo_d = pd.DataFrame({"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr}, index=d.index)
+    for c in ["N°", "Productos", "Precio Venta Bruto", "Precio KG"]:
+        nuevo_d[c] = d[c].values
+    for c in DET_COLS_LP:
+        nuevo_d[c] = d[c].astype(str).values if c in d.columns else ""
+    det = pd.concat([det[det["lote"].astype(str).str.strip() != lote], nuevo_d[DET_ALL]], ignore_index=True)
+    det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
+    try:
+        save_df(det, "historial_detalle")
+    except Exception as e:
+        raise RuntimeError(f"el lote se registró en el historial, pero no se pudo guardar el detalle de costos: {e}")
+    return (f"✅ Lote {lote} {'actualizado' if existia else 'enviado'} a Lista de Precios: {len(d)} producto(s) con todo el detalle · "
+            f"llegada {fecha_llegada:%d/%m/%Y}. La fecha se puede corregir en Lista de Precios → Administración.")
+
 
 tab1, tab2, tab3 = st.tabs(["📥 Recepción", "⚙️ Configuración", "💰 Precios de Venta"])
 
@@ -973,5 +1034,22 @@ with tab3:
         st.download_button("📥 Descargar Excel de Precios de Venta", data=output.getvalue(),
                            file_name="Precios_de_Venta.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        st.markdown("##### 📤 Enviar a Lista de Precios")
+        _bc1, _bc2 = st.columns([1, 3], vertical_alignment="bottom")
+        try:
+            from zoneinfo import ZoneInfo
+            _hoy_lp = datetime.now(ZoneInfo("America/Santiago")).date()
+        except Exception:
+            _hoy_lp = datetime.now().date()
+        _fll = _bc1.date_input("Fecha de llegada a bodega", value=_hoy_lp, format="DD/MM/YYYY", key="fecha_llegada_lp")
+        if _bc2.button("📤 Enviar a Lista de Precios (queda recepcionado con todo el detalle)", type="primary",
+                       help="Registra el lote directamente en el historial de Lista de Precios, con costos, insumos, márgenes y precios. "
+                            "No necesitas descargar ni subir el Excel."):
+            try:
+                _msg = enviar_a_lista_precios(st.session_state.df_precios, _fll)
+                st.success(_msg)
+            except Exception as e:
+                st.error(f"❌ No se pudo enviar a Lista de Precios: {e}")
 
 st.caption("Desarrollado para La Trilla con ❤️ • Datos en Google Sheets v1.0")

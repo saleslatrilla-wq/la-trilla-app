@@ -9,35 +9,110 @@ import hmac
 import unicodedata
 import base64
 import streamlit.components.v1 as components
+import time
+from gspread.exceptions import APIError, WorksheetNotFound
+from gspread.utils import rowcol_to_a1
 
 st.set_page_config(page_title="La Trilla - Lista de Precios", layout="wide", page_icon="📋")
 
 # ===================== CONEXIÓN A GOOGLE SHEETS =====================
 spreadsheet = st.session_state.google_spreadsheet
 
-def load_sheet(sheet_name):
-    try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-        data = worksheet.get_all_records()
-        return pd.DataFrame(data)
-    except:
+def _retry(fn, *args, **kwargs):
+    """Reintenta ante límites de cuota (429) o errores temporales de Google."""
+    for intento in range(4):
         try:
-            worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="1000", cols="20")
-        except:
-            pass
-        return pd.DataFrame()
+            return fn(*args, **kwargs)
+        except APIError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status in (429, 500, 502, 503) and intento < 3:
+                time.sleep(2 ** (intento + 1))
+                continue
+            raise
 
-def save_sheet(sheet_name, df):
+def _get_ws(sheet_name, create=True):
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-    except:
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="1000", cols="20")
-    worksheet.clear()
-    df = df.replace([float('nan'), float('inf'), -float('inf')], [None, None, None])
-    if not df.empty:
-        worksheet.update([df.columns.values.tolist()] + df.values.tolist())
-    else:
-        worksheet.update([[]])
+        return _retry(spreadsheet.worksheet, sheet_name)
+    except WorksheetNotFound:
+        if not create:
+            return None
+        return _retry(spreadsheet.add_worksheet, title=sheet_name, rows=1000, cols=20)
+
+def _ensure_size(ws, rows, cols):
+    if ws.row_count < rows or ws.col_count < cols:
+        _retry(ws.resize, rows=max(ws.row_count, rows + 50), cols=max(ws.col_count, cols))
+
+def load_sheet(sheet_name):
+    # Si la lectura falla NO se devuelve una tabla vacía (eso terminaba sobreescribiendo la hoja al guardar).
+    try:
+        ws = _get_ws(sheet_name)
+        data = _retry(ws.get_all_records)
+    except Exception as e:
+        st.error(f"❌ No se pudo leer la hoja '{sheet_name}' de Google Sheets ({e}). "
+                 "Espera unos segundos y recarga la página. No se modificó ningún dato.")
+        st.stop()
+    return pd.DataFrame(data)
+
+def load_sheet_str(sheet_name):
+    """Lee una hoja como texto (sin convertir números). None si la hoja no existe o no tiene filas."""
+    try:
+        ws = _get_ws(sheet_name, create=False)
+        if ws is None:
+            return None
+        vals = _retry(ws.get_all_values)
+    except Exception as e:
+        st.error(f"❌ No se pudo leer la hoja '{sheet_name}' ({e}). Recarga la página en unos segundos.")
+        st.stop()
+    if len(vals) < 2:
+        return None
+    return pd.DataFrame(vals[1:], columns=vals[0])
+
+def _to_native(val):
+    import numpy as np
+    if val is None:
+        return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        if f != f or f in (float("inf"), float("-inf")):
+            return ""
+        return int(f) if f == int(f) else f
+    return str(val)
+
+def save_sheet(sheet_name, df, allow_empty=False):
+    """Guardado SEGURO: respaldo en '_backup_<hoja>', escribe primero los datos nuevos y recién después limpia lo que sobra.
+    Se niega a guardar una tabla vacía sobre una hoja con datos (salvo allow_empty=True)."""
+    if df is None or len(df.columns) == 0:
+        raise ValueError("la tabla no tiene columnas; se canceló el guardado para no borrar la hoja")
+    ws = _get_ws(sheet_name)
+    old = _retry(ws.get_all_values, value_render_option="UNFORMATTED_VALUE")
+    old_rows = len(old)
+    old_cols = max((len(r) for r in old), default=0)
+    if df.empty and old_rows > 1 and not allow_empty:
+        raise ValueError("la tabla en memoria está vacía pero la hoja tiene datos; se canceló el guardado para no borrarlos")
+    rows = [[_to_native(c) for c in df.columns.tolist()]]
+    for _, r in df.astype(object).iterrows():
+        rows.append([_to_native(v) for v in r])
+    n_rows, n_cols = len(rows), len(rows[0])
+    if old_rows > 1:
+        bk = _get_ws(f"_backup_{sheet_name}")
+        _ensure_size(bk, old_rows, old_cols)
+        _retry(bk.clear)
+        _retry(bk.update, values=old, range_name="A1", value_input_option="RAW")
+    _ensure_size(ws, n_rows, n_cols)
+    _retry(ws.update, values=rows, range_name="A1", value_input_option="RAW")
+    if old_rows > n_rows:
+        _retry(ws.batch_clear, [f"A{n_rows + 1}:{rowcol_to_a1(old_rows, max(old_cols, n_cols))}"])
+    if old_cols > n_cols:
+        _retry(ws.batch_clear, [f"{rowcol_to_a1(1, n_cols + 1)}:{rowcol_to_a1(old_rows, old_cols)}"])
 
 # ==================== ETIQUETAS DESDE GOOGLE DRIVE ====================
 ETIQUETAS_FOLDER_ID = "1T8T3Lt3VyckBwPWkZISpjR_KgYo1aJR7"
@@ -112,18 +187,26 @@ def style_by_numero(df):
     return df.style.apply(apply_color, axis=1).set_properties(**{'text-align': 'left', 'font-size': '14px'})
 
 # ==================== CARGAR PRECIOS ====================
-def cargar_precios(uploaded_file):
-    if uploaded_file is None:
+# Columnas de detalle (costos, insumos, márgenes…) que exporta la Calculadora y que ahora se conservan en el historial
+DETALLE_COLS = ["Producto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado", "Margen Real",
+                "Utilidad Neta", "IVA", "Costos de Venta", "Precio Venta Neto", "Bruto sin redondeo"]
+
+def preparar_precios(df):
+    """Normaliza el DataFrame de la Calculadora (leído de Excel o enviado por hoja) y conserva el detalle."""
+    if df is None or df.empty:
+        st.error("El archivo no tiene filas.")
         return None
-    df = pd.read_excel(uploaded_file, engine="xlrd" if uploaded_file.name.endswith(".xls") else "openpyxl")
+    df = df.copy()
     if "Precio Venta Bruto" in df.columns and "Redondeo" in df.columns:
-        df = df.drop(columns=["Precio Venta Bruto"])
+        df = df.rename(columns={"Precio Venta Bruto": "Bruto sin redondeo"})   # el bruto previo al redondeo ya no se descarta
     df = df.rename(columns={"Subproducto": "Productos", "Redondeo": "Precio Venta Bruto"})
     columnas = ["N°", "Lote", "Productos", "Precio Venta Bruto", "Precio KG"]
     for col in columnas:
         if col not in df.columns:
             st.error(f"Falta columna: {col}")
             return None
+    for c in ("Precio Venta Bruto", "Precio KG"):
+        df[c] = df[c].replace(r"^\s*$", pd.NA, regex=True)
 
     # Filtrar filas sin precios válidos (ej: productos a granel/Saco sin margen configurado -> Redondeo/Precio KG vacíos)
     df = df.dropna(subset=["Precio Venta Bruto", "Precio KG"])
@@ -133,12 +216,94 @@ def cargar_precios(uploaded_file):
                  "Asegúrate de configurar márgenes > 0% en la Calculadora de Precios para los productos que quieres recepcionar.")
         return None
 
+    df["N°"] = pd.to_numeric(df["N°"], errors="coerce").fillna(0).astype(int)
     df["Precio Venta Bruto"] = df["Precio Venta Bruto"].apply(format_clp)
     df["Precio KG"] = df["Precio KG"].apply(format_clp)
-    return df
+    for c in DETALLE_COLS:
+        if c in df.columns:
+            df[c] = df[c].fillna("").astype(str)
+    return df.reset_index(drop=True)
+
+def cargar_precios(uploaded_file):
+    if uploaded_file is None:
+        return None
+    df = pd.read_excel(uploaded_file, engine="xlrd" if uploaded_file.name.endswith(".xls") else "openpyxl")
+    return preparar_precios(df)
+
+# ---- envío directo desde la Calculadora (hoja 'precios_pendientes') ----
+PENDIENTES_SHEET = "precios_pendientes"
+
+def leer_pendientes():
+    d = load_sheet_str(PENDIENTES_SHEET)
+    if d is None:
+        return None
+    d = d[(d.astype(str).apply(lambda c: c.str.strip()) != "").any(axis=1)].reset_index(drop=True)   # ignora filas vacías
+    return None if d.empty else d
+
+def limpiar_pendientes():
+    d = leer_pendientes()
+    if d is not None:
+        save_sheet(PENDIENTES_SHEET, d.iloc[0:0], allow_empty=True)
 
 # ==================== HISTORIAL EN GOOGLE SHEETS ====================
 HISTORIAL_SHEET = "historial_precios"
+
+DETALLE_SHEET = "historial_detalle"   # una fila por (lote, producto) con costos, insumos, márgenes y precios
+COLS_DETALLE = ["lote", "fecha_llegada", "fecha_recepcion", "N°", "Productos", "Precio Venta Bruto", "Precio KG"] + DETALLE_COLS
+
+def cargar_detalle():
+    d = load_sheet_str(DETALLE_SHEET)
+    if d is None:
+        return pd.DataFrame(columns=COLS_DETALLE)
+    for c in COLS_DETALLE:
+        if c not in d.columns:
+            d[c] = ""
+    return d[COLS_DETALLE].astype(str)
+
+def _guardar_detalle_df(d, allow_empty=False):
+    d = d[COLS_DETALLE].copy()
+    d["N°"] = pd.to_numeric(d["N°"], errors="coerce").fillna(0).astype(int)
+    save_sheet(DETALLE_SHEET, d.reset_index(drop=True), allow_empty=allow_empty)
+
+def guardar_detalle_lote(df, lote, fecha_llegada, fecha_recepcion):
+    """Guarda (reemplazando lo anterior de ese lote) el detalle completo de cada producto."""
+    nuevo = pd.DataFrame({"lote": str(lote), "fecha_llegada": fecha_llegada, "fecha_recepcion": fecha_recepcion}, index=df.index)
+    for c in ["N°", "Productos", "Precio Venta Bruto", "Precio KG"]:
+        nuevo[c] = df[c].values
+    for c in DETALLE_COLS:
+        nuevo[c] = df[c].values if c in df.columns else ""
+    actual = cargar_detalle()
+    actual = actual[actual["lote"].str.strip() != str(lote).strip()]
+    _guardar_detalle_df(pd.concat([actual, nuevo[COLS_DETALLE]], ignore_index=True))
+
+def sincronizar_detalle_lote(lote_old, lote_new, fecha_ll, registros):
+    """Tras editar un lote en Administración: el detalle sigue al lote (nombre, fecha, productos y precios)."""
+    try:
+        det = cargar_detalle()
+        m = det["lote"].str.strip() == str(lote_old).strip()
+        if not m.any():
+            return
+        previo = {_norm(r["Productos"]): r for _, r in det[m].iterrows()}
+        fr = det[m]["fecha_recepcion"].iloc[0]
+        filas = []
+        for r in registros:
+            base = previo.get(_norm(r["Productos"]))
+            fila = {c: (base[c] if base is not None else "") for c in COLS_DETALLE}
+            fila.update({"lote": lote_new, "fecha_llegada": fecha_ll, "fecha_recepcion": fr, "N°": r["N°"],
+                         "Productos": r["Productos"], "Precio Venta Bruto": r["Precio Venta Bruto"], "Precio KG": r["Precio KG"]})
+            filas.append(fila)
+        _guardar_detalle_df(pd.concat([det[~m], pd.DataFrame(filas, columns=COLS_DETALLE)], ignore_index=True))
+    except Exception as e:
+        st.warning(f"El lote se guardó, pero no se pudo actualizar su detalle de costos: {e}")
+
+def eliminar_detalle_lote(lote):
+    try:
+        det = cargar_detalle()
+        m = det["lote"].str.strip() == str(lote).strip()
+        if m.any():
+            _guardar_detalle_df(det[~m], allow_empty=True)
+    except Exception as e:
+        st.warning(f"No se pudo eliminar el detalle de costos del lote: {e}")
 
 def guardar_lote_historial(df, fecha_llegada):
     fecha = fecha_llegada.strftime("%Y-%m-%d")
@@ -153,7 +318,11 @@ def guardar_lote_historial(df, fecha_llegada):
     df_actual = load_sheet(HISTORIAL_SHEET)
     df_actual = pd.concat([df_actual, nuevo_registro], ignore_index=True)
     save_sheet(HISTORIAL_SHEET, df_actual)
-    st.success(f"✅ Lote {df['Lote'].iloc[0]} guardado en Google Sheets")
+    try:
+        guardar_detalle_lote(df, df["Lote"].iloc[0], fecha, fecha_recepcion)
+        st.success(f"✅ Lote {df['Lote'].iloc[0]} guardado en Google Sheets (con detalle de costos y márgenes)")
+    except Exception as e:
+        st.warning(f"✅ Lote {df['Lote'].iloc[0]} guardado, pero NO se pudo guardar el detalle de costos: {e}")
 
 def listar_lotes_con_fecha():
     """[(lote, 'dd/mm/aaaa')] ordenado por fecha de llegada a bodega, la más reciente primero."""
@@ -513,20 +682,22 @@ def editor_datos_lote(lote, productos, prefijo):
             "cubre": len(prods),
             "incluye": ", ".join(prods),
         })
-    ed = st.data_editor(
-        pd.DataFrame(filas), hide_index=True, use_container_width=True, num_rows="fixed",
-        key=f"dp_{prefijo}_{lote}_{st.session_state.get('dp_ver', 0)}",
-        column_config={
-            "producto_madre": st.column_config.TextColumn("Producto madre", disabled=True),
-            "origen": st.column_config.SelectboxColumn("País de origen", options=PAISES),
-            "fecha_produccion": st.column_config.TextColumn("Producción (MM/AAAA)", validate=REGEX_FECHA),
-            "fecha_vencimiento": st.column_config.TextColumn("Vencimiento (MM/AAAA)", validate=REGEX_FECHA),
-            "cubre": st.column_config.NumberColumn("Productos", disabled=True),
-            "incluye": st.column_config.TextColumn("Incluye", disabled=True, width="large"),
-        },
-    )
+    with st.form(f"form_dp_{prefijo}_{lote}"):
+        ed = st.data_editor(
+            pd.DataFrame(filas), hide_index=True, use_container_width=True, num_rows="fixed",
+            key=f"dp_{prefijo}_{lote}_{st.session_state.get('dp_ver', 0)}",
+            column_config={
+                "producto_madre": st.column_config.TextColumn("Producto madre", disabled=True),
+                "origen": st.column_config.SelectboxColumn("País de origen", options=PAISES),
+                "fecha_produccion": st.column_config.TextColumn("Producción (MM/AAAA)", validate=REGEX_FECHA),
+                "fecha_vencimiento": st.column_config.TextColumn("Vencimiento (MM/AAAA)", validate=REGEX_FECHA),
+                "cubre": st.column_config.NumberColumn("Productos", disabled=True),
+                "incluye": st.column_config.TextColumn("Incluye", disabled=True, width="large"),
+            },
+        )
+        guardar_dp = st.form_submit_button("💾 Guardar origen y fechas del lote", type="primary")
 
-    if st.button("💾 Guardar origen y fechas del lote", type="primary", key=f"guardar_dp_{prefijo}"):
+    if guardar_dp:
         ed2 = ed.fillna("").astype(str)
 
         def _fecha_ok(x):
@@ -977,26 +1148,50 @@ with tab1:
         st.success("✅ Recepción exitosa")
         st.session_state.recepcion_exitosa = False
 
-    uploaded_file = st.file_uploader(
-        "Subir archivo Excel de precios (Modulo/ 3. 📊Calculadora de Precios -> 💰 Precios de Venta -> 📤Descargar Excel de Precios de Venta)",
-        type=["xlsx", "xls"],
-        key=f"uploader_key_{st.session_state.uploader_counter}"
-    )
+    pend_df = leer_pendientes()
+    _ops = (["📤 Enviada desde la Calculadora"] if pend_df is not None else []) + ["📁 Subir archivo Excel"]
+    if len(_ops) > 1:
+        fuente = st.radio("Origen de los precios", _ops, horizontal=True, key=f"fuente_{st.session_state.uploader_counter}")
+    else:
+        fuente = _ops[0]
+    desde_calc = fuente.startswith("📤")
+    df = None
+    if desde_calc:
+        _env = str(pend_df["Enviado"].iloc[0]) if "Enviado" in pend_df.columns else ""
+        st.caption(f"Precios enviados desde la Calculadora{' el ' + _env if _env else ''} · {len(pend_df)} fila(s), con todo el detalle de costos y márgenes.")
+        df = preparar_precios(pend_df)
+    else:
+        uploaded_file = st.file_uploader(
+            "Subir archivo Excel de precios (Modulo/ 3. 📊Calculadora de Precios -> 💰 Precios de Venta -> 📤Descargar Excel de Precios de Venta)",
+            type=["xlsx", "xls"],
+            key=f"uploader_key_{st.session_state.uploader_counter}"
+        )
+        if uploaded_file:
+            df = cargar_precios(uploaded_file)
 
-    if uploaded_file:
-        df = cargar_precios(uploaded_file)
-        if df is not None:
-            fecha_llegada = st.date_input("Fecha de llegada a Bodega", value=None)
-            st.subheader("Vista previa del lote")
-            columnas_mostrar = ["Lote", "Productos", "Precio Venta Bruto", "Precio KG"]
-            df_preview = df[columnas_mostrar + ["N°"]].copy()
-            styled_df = style_by_numero(df_preview)
-            st.dataframe(styled_df, use_container_width=True, hide_index=True)
-            if st.button("📦 Recepcionar Lotes", type="primary", disabled=fecha_llegada is None):
-                guardar_lote_historial(df, fecha_llegada)
-                st.session_state.recepcion_exitosa = True
-                st.session_state.uploader_counter += 1
-                st.rerun()
+    if df is not None:
+        fecha_llegada = st.date_input("Fecha de llegada a Bodega", value=None)
+        st.subheader("Vista previa del lote")
+        columnas_mostrar = ["Lote", "Productos", "Precio Venta Bruto", "Precio KG"]
+        df_preview = df[columnas_mostrar + ["N°"]].copy()
+        styled_df = style_by_numero(df_preview)
+        st.dataframe(styled_df, use_container_width=True, hide_index=True)
+        _cols_det = ["N°", "Productos"] + [c for c in DETALLE_COLS if c in df.columns]
+        with st.expander("📊 Detalle de costos, insumos y márgenes que se guardará con el lote"):
+            if len(_cols_det) <= 2:
+                st.caption("Este archivo no trae detalle de costos (solo precios).")
+            else:
+                st.dataframe(df[_cols_det + ["Precio Venta Bruto", "Precio KG"]], use_container_width=True, hide_index=True)
+        if st.button("📦 Recepcionar Lotes", type="primary", disabled=fecha_llegada is None):
+            guardar_lote_historial(df, fecha_llegada)
+            if desde_calc:
+                try:
+                    limpiar_pendientes()
+                except Exception as e:
+                    st.warning(f"No se pudo limpiar el envío pendiente: {e}")
+            st.session_state.recepcion_exitosa = True
+            st.session_state.uploader_counter += 1
+            st.rerun()
 
 # ====================== TAB 2 - CONSULTAR LOTES ======================
 with tab2:
@@ -1166,7 +1361,7 @@ with tab3:
         if st.session_state.get("adm_msg"):
             st.success(st.session_state.pop("adm_msg"))
 
-        sub_a, sub_b = st.tabs(["✏️ Editar registros de lotes", "🏷️ Origen y fechas por lote"])
+        sub_a, sub_b, sub_c = st.tabs(["✏️ Editar registros de lotes", "🏷️ Origen y fechas por lote", "📊 Detalle de costos y márgenes"])
 
         # ---------- EDITAR LOTES ----------
         with sub_a:
@@ -1186,26 +1381,27 @@ with tab3:
                     fecha_dt = pd.to_datetime(fila_h["fecha_llegada"], errors="coerce")
                     fecha_actual = fecha_dt.date() if pd.notna(fecha_dt) else datetime.now().date()
 
-                    c1, c2 = st.columns(2)
-                    nuevo_nombre = c1.text_input("Lote", value=str(fila_h["lote"]), key=f"adm_nom_{lote_edit}")
-                    fecha_ll = c2.date_input("Fecha de llegada a Bodega", value=fecha_actual,
-                                             format="DD/MM/YYYY", key=f"adm_fecha_{lote_edit}")
+                    with st.form(f"adm_form_{lote_edit}"):
+                        c1, c2 = st.columns(2)
+                        nuevo_nombre = c1.text_input("Lote", value=str(fila_h["lote"]), key=f"adm_nom_{lote_edit}")
+                        fecha_ll = c2.date_input("Fecha de llegada a Bodega", value=fecha_actual,
+                                                 format="DD/MM/YYYY", key=f"adm_fecha_{lote_edit}")
+                        st.caption("Edita, agrega o elimina filas. Los precios pueden escribirse como 1500 o $1.500. "
+                                   "Las filas sin producto se ignoran. Nada se guarda ni se recarga hasta presionar **Guardar cambios**.")
+                        df_prod = pd.DataFrame(prods, columns=["N°", "Productos", "Precio Venta Bruto", "Precio KG"])
+                        editado = st.data_editor(
+                            df_prod, num_rows="dynamic", hide_index=True, use_container_width=True,
+                            key=f"adm_ed_{lote_edit}",
+                            column_config={
+                                "N°": st.column_config.NumberColumn("N°", step=1),
+                                "Productos": st.column_config.TextColumn("Productos"),
+                                "Precio Venta Bruto": st.column_config.TextColumn("Precio Venta Bruto"),
+                                "Precio KG": st.column_config.TextColumn("Precio KG"),
+                            },
+                        )
+                        guardar_adm = st.form_submit_button("💾 Guardar cambios", type="primary")
 
-                    st.caption("Edita, agrega o elimina filas. Los precios pueden escribirse como 1500 o $1.500. "
-                               "Las filas sin producto se ignoran.")
-                    df_prod = pd.DataFrame(prods, columns=["N°", "Productos", "Precio Venta Bruto", "Precio KG"])
-                    editado = st.data_editor(
-                        df_prod, num_rows="dynamic", hide_index=True, use_container_width=True,
-                        key=f"adm_ed_{lote_edit}",
-                        column_config={
-                            "N°": st.column_config.NumberColumn("N°", step=1),
-                            "Productos": st.column_config.TextColumn("Productos"),
-                            "Precio Venta Bruto": st.column_config.TextColumn("Precio Venta Bruto"),
-                            "Precio KG": st.column_config.TextColumn("Precio KG"),
-                        },
-                    )
-
-                    if st.button("💾 Guardar cambios", type="primary", key="adm_guardar"):
+                    if guardar_adm:
                         nombre = nuevo_nombre.strip()
                         errores, registros = [], []
                         if not nombre:
@@ -1233,6 +1429,7 @@ with tab3:
                             df_hist.loc[idx, "fecha_llegada"] = fecha_ll.strftime("%Y-%m-%d")
                             df_hist.loc[idx, "productos_json"] = json.dumps(registros, ensure_ascii=False)
                             save_sheet(HISTORIAL_SHEET, df_hist)
+                            sincronizar_detalle_lote(lote_edit, nombre, fecha_ll.strftime("%Y-%m-%d"), registros)
                             if nombre != str(lote_edit):
                                 mover_o_borrar_datos_lote(lote_edit, nombre)
                             st.session_state.pop("data_lote", None)
@@ -1243,7 +1440,8 @@ with tab3:
                         st.warning("Se elimina el registro del historial y sus datos de origen/fechas. Esta acción no se puede deshacer.")
                         confirmar = st.checkbox("Confirmo que quiero eliminar este lote", key=f"adm_conf_{lote_edit}")
                         if st.button("Eliminar lote", disabled=not confirmar, key="adm_del"):
-                            save_sheet(HISTORIAL_SHEET, df_hist.drop(index=idx).reset_index(drop=True))
+                            save_sheet(HISTORIAL_SHEET, df_hist.drop(index=idx).reset_index(drop=True), allow_empty=True)
+                            eliminar_detalle_lote(lote_edit)
                             mover_o_borrar_datos_lote(lote_edit)
                             st.session_state.pop("data_lote", None)
                             st.session_state.adm_msg = f"🗑️ Lote '{lote_edit}' eliminado"
@@ -1258,4 +1456,62 @@ with tab3:
                 if data_l:
                     editor_datos_lote(lote_dp, data_l["productos"], "adm")
 
-st.caption("Desarrollado para La Trilla con ❤️ • Datos en Google Sheets v1.6 (impresión directa Godex G300, modo nativo)")
+        # ---------- DETALLE DE COSTOS Y MÁRGENES (historial completo) ----------
+        with sub_c:
+            st.caption("Historial completo de cada lote con costos, insumos, MOD/MOI, márgenes y precios, tal como los calculó la "
+                       "Calculadora (se guarda al recepcionar). «Precio Venta Bruto» es el precio ya redondeado.")
+            det = cargar_detalle()
+            lotes_rec = listar_lotes_recibidos()
+            sin_det = [l for l in lotes_rec if str(l).strip() not in set(det["lote"].str.strip())]
+            f1, f2 = st.columns(2)
+            lote_f = f1.selectbox("Lote", ["(todos)"] + lotes_rec, key="det_lote")
+            busca_d = f2.text_input("🔎 Buscar producto", key="det_busca", placeholder="Escribe una o más palabras...")
+            v = det
+            if lote_f != "(todos)":
+                v = v[v["lote"].str.strip() == str(lote_f).strip()]
+            if busca_d.strip():
+                _pal = _norm(busca_d).split()
+                v = v[v["Productos"].map(lambda p: all(w in _norm(p) for w in _pal))]
+            if v.empty:
+                st.info("No hay detalle guardado para esta selección." if not det.empty else
+                        "Aún no hay detalle guardado: se guarda automáticamente al recepcionar un lote nuevo.")
+            else:
+                v = v.assign(_f=pd.to_datetime(v["fecha_llegada"], errors="coerce"), _n=pd.to_numeric(v["N°"], errors="coerce"))
+                v = v.sort_values(["_f", "lote", "_n"], ascending=[False, True, True], na_position="last")
+                vista = v.drop(columns=["_f", "_n", "fecha_recepcion"]).copy()
+                vista["fecha_llegada"] = vista["fecha_llegada"].map(format_fecha_chilena)
+                vista = vista.rename(columns={"lote": "Lote", "fecha_llegada": "Llegada"})
+                st.caption(f"{len(vista)} fila(s) · {vista['Lote'].nunique()} lote(s)")
+                st.dataframe(vista, use_container_width=True, hide_index=True, height=480)
+                _buf = BytesIO()
+                with pd.ExcelWriter(_buf, engine="openpyxl") as _xw:
+                    vista.to_excel(_xw, index=False, sheet_name="Detalle")
+                st.download_button("📥 Descargar detalle (Excel)", _buf.getvalue(), file_name="Detalle_lotes_precios.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            if sin_det:
+                st.info(f"{len(sin_det)} lote(s) recepcionados antes de que se guardara el detalle: " + ", ".join(map(str, sin_det[:8]))
+                        + ("…" if len(sin_det) > 8 else ""))
+            with st.expander("➕ Completar el detalle de un lote anterior desde su Excel"):
+                st.caption("Sube el Excel de Precios de Venta de la Calculadora de ese lote: se guarda el detalle de los productos que "
+                           "coinciden por nombre con el lote ya registrado (los precios del lote no se modifican).")
+                l_b = st.selectbox("Lote", [""] + lotes_rec, key="det_bf_lote", placeholder="Selecciona un lote...")
+                up_b = st.file_uploader("Excel de Precios de Venta", type=["xlsx", "xls"], key="det_bf_up")
+                if l_b and up_b:
+                    dfb = cargar_precios(up_b)
+                    data_b = cargar_historial_lote(l_b)
+                    if dfb is not None and data_b:
+                        guardados = {_norm(p["Productos"]): p for p in data_b["productos"]}
+                        dfb = dfb[dfb["Productos"].map(lambda x: _norm(x) in guardados)].reset_index(drop=True)
+                        st.caption(f"{len(dfb)} producto(s) del Excel coinciden con el lote «{l_b}» ({len(guardados)} registrados).")
+                        if not dfb.empty and st.button("💾 Guardar detalle en este lote", type="primary", key="det_bf_ok"):
+                            for c_ in ("Precio Venta Bruto", "Precio KG"):     # se respetan los precios ya registrados en el lote
+                                dfb[c_] = [guardados[_norm(x)].get(c_, y) for x, y in zip(dfb["Productos"], dfb[c_])]
+                            dfb["N°"] = [guardados[_norm(x)].get("N°", y) for x, y in zip(dfb["Productos"], dfb["N°"])]
+                            try:
+                                guardar_detalle_lote(dfb, l_b, data_b["fecha_llegada"], data_b["fecha_recepcion"])
+                                st.session_state.adm_msg = f"✅ Detalle del lote '{l_b}' guardado ({len(dfb)} productos)"
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"No se pudo guardar el detalle: {e}")
+
+st.caption("Desarrollado para La Trilla con ❤️ • Datos en Google Sheets v1.7 (detalle de costos y márgenes en el historial)")
