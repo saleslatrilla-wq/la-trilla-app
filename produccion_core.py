@@ -156,6 +156,33 @@ def _rellenar(esc, f, meta):
         esc[max(cab, key=lambda e: f[e])] += 1
 
 
+def _equilibrar(K, sib, minimos):
+    """Reparte K kg entre los formatos del mismo producto madre para que todos terminen con los mismos días de cobertura.
+    sib: [{env,f,v,s}] (v = venta diaria en unidades, s = stock en unidades)."""
+    def kg(T):
+        return sum(x["f"] * max(0.0, T * x["v"] - x["s"]) for x in sib)
+    lo, hi = 0.0, 1000.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if kg(mid) <= K else (lo, mid)
+    T = lo
+    esc = {x["env"]: int(max(0.0, T * x["v"] - x["s"])) for x in sib}
+    for x in sib:                                   # quita tandas demasiado chicas
+        if 0 < esc[x["env"]] < minimos.get(x["env"], 1):
+            esc[x["env"]] = 0
+    esc = {e: u for e, u in esc.items() if u > 0}
+    if not esc:
+        return None
+    info = {x["env"]: x for x in sib}
+    while True:                                     # rellena el resto con el formato que quede con menos cobertura
+        resto = K - sum(esc[e] * info[e]["f"] for e in esc)
+        cab = [e for e in esc if info[e]["f"] <= resto + 1e-6]
+        if not cab:
+            return esc
+        e = min(cab, key=lambda e: (info[e]["s"] + esc[e]) / info[e]["v"])
+        esc[e] += 1
+
+
 def _ajustar_a_envase(units, f, kgm, p, stock_kg, medio):
     """units: {env: unidades}; f: {env: kg/unidad}. Escala para no sobrepasar la materia prima
     y propone envase completo cuando falta >= medio envase."""
@@ -271,6 +298,28 @@ def generar_plan(stock_df, ventas_df, prd, cfg, parciales, fecha, manuales=None,
         units = _ajustar_a_envase(units, f, kgm, p, stock_kg, P["medio_envase"])
         if not units:
             continue
+        # equilibrar: repartir los kg entre TODOS los formatos del producto (incluye los que aún no están bajos)
+        if all(x["motivo"] != "MANTENER" for x in g):
+            sib, mins = [], {}
+            mc = cm.get(m)
+            for e in por_madre[m]:
+                fc = cf.get(e)
+                if fc is not None and _bool(fc["Nunca_envasar"]):
+                    continue
+                v = vd.get(e, 0)
+                if v <= 0:
+                    continue
+                if vend.get(e, 0) < P["esporadico_unid"] and sum(vend.get(x, 0) for x in por_madre[m] if x != e) >= 10:
+                    continue
+                fe = env2madre[e][1]
+                sib.append(dict(env=e, f=fe, v=v, s=stock.get(e, 0)))
+                mn = _num(mc["Min_unidades"]) if mc is not None else 0
+                mins[e] = mn or max(P["min_unidades"], math.ceil(P["min_kg"] / fe))
+            K = sum(u * f[e] for e, u in units.items())
+            eq = _equilibrar(K, sib, mins) if len(sib) > 1 else None
+            if eq:
+                units = eq
+                f = {x["env"]: x["f"] for x in sib}
         nl, nu = len(units), sum(units.values())
         if lineas + nl > cap_prod or unid + nu > cap_unid:
             omitidos += 1
