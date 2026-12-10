@@ -3,6 +3,9 @@ import pandas as pd
 from io import BytesIO
 import re
 import math
+import time
+from gspread.exceptions import APIError, WorksheetNotFound
+from gspread.utils import rowcol_to_a1
 
 st.set_page_config(page_title="Precios App", layout="wide", initial_sidebar_state="collapsed")
 st.title("📊 Automatizador de Precios")
@@ -26,84 +29,203 @@ def normalize_numeric_string(val):
             return val
     return val
 
+# ---------------------------------------------------------------------------
+# Acceso a Google Sheets (con reintentos y escritura segura)
+# ---------------------------------------------------------------------------
+def _retry(fn, *args, **kwargs):
+    """Reintenta ante límites de cuota (429) o errores temporales de Google."""
+    for intento in range(4):
+        try:
+            return fn(*args, **kwargs)
+        except APIError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status in (429, 500, 502, 503) and intento < 3:
+                time.sleep(2 ** (intento + 1))
+                continue
+            raise
+
+def _get_ws(sheet_name):
+    try:
+        return _retry(spreadsheet.worksheet, sheet_name)
+    except WorksheetNotFound:
+        return _retry(spreadsheet.add_worksheet, title=sheet_name, rows=1000, cols=20)
+
+def _ensure_size(ws, rows, cols):
+    if ws.row_count < rows or ws.col_count < cols:
+        _retry(ws.resize, rows=max(ws.row_count, rows + 50), cols=max(ws.col_count, cols))
+
 def load_sheet(sheet_name):
+    # IMPORTANTE: si la lectura falla NO devolvemos una tabla vacía (eso era lo que
+    # luego terminaba sobreescribiendo la planilla). Mostramos el error y detenemos.
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-        all_values = worksheet.get_all_values()
-        if not all_values or len(all_values) < 2:
-            return pd.DataFrame()
-        headers = all_values[0]
-        rows = all_values[1:]
-        df = pd.DataFrame(rows, columns=headers)
-        for col in df.columns:
-            df[col] = df[col].apply(normalize_numeric_string)
-        return df
-    except:
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="1000", cols="20")
+        worksheet = _get_ws(sheet_name)
+        all_values = _retry(worksheet.get_all_values)
+    except Exception as e:
+        st.error(f"❌ No se pudo leer la hoja '{sheet_name}' de Google Sheets ({e}). "
+                 "Espera unos segundos y recarga la página. No se modificó ningún dato.")
+        st.stop()
+    if not all_values or len(all_values) < 2:
         return pd.DataFrame()
+    headers = all_values[0]
+    rows = all_values[1:]
+    df = pd.DataFrame(rows, columns=headers)
+    for col in df.columns:
+        df[col] = df[col].apply(normalize_numeric_string)
+    return df
 
-def save_sheet(sheet_name, df):
-    try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-    except:
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="1000", cols="20")
-    worksheet.clear()
-    df = df.replace([float('nan'), float('inf'), -float('inf')], [None, None, None])
-    if not df.empty:
-        worksheet.update([df.columns.values.tolist()] + df.values.tolist())
-    else:
-        worksheet.update([[]])
-
-def save_df(df, sheet_name):
+def _to_native(val):
     import numpy as np
+    if val is None:
+        return ""
     try:
-        worksheet = spreadsheet.worksheet(sheet_name)
-    except:
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows="1000", cols="20")
-    worksheet.clear()
-
-    if df is None or df.empty:
-        worksheet.update([[]])
-        return
-
-    # Robust cleaning: handle NaN, pd.NA, inf, numpy types, etc.
-    df_clean = df.astype(object).where(pd.notna(df), None)
-    df_clean = df_clean.replace([float('inf'), -float('inf'), np.inf, -np.inf], None)
-
-    def _to_native(val):
-        if val is None:
-            return ""
         if pd.isna(val):
             return ""
-        if isinstance(val, (bool, np.bool_)):
-            return bool(val)
-        if isinstance(val, (np.integer,)):
-            return int(val)
-        if isinstance(val, (np.floating,)):
-            if val != val or val == float('inf') or val == -float('inf'):
-                return ""
-            return float(val)
-        if isinstance(val, float):
-            if val != val or val == float('inf') or val == -float('inf'):
-                return ""
-            if val == int(val):
-                return int(val)
-            return float(val)
-        if isinstance(val, (int, np.integer)):
-            return int(val)
-        # Everything else as string (safe for JSON)
-        return str(val)
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        if f != f or f in (float("inf"), float("-inf")):
+            return ""
+        return int(f) if f == int(f) else f
+    return str(val)
 
-    rows = []
-    # Header row
-    header = [_to_native(c) for c in df_clean.columns.tolist()]
-    rows.append(header)
+def save_df(df, sheet_name, allow_empty=False):
+    """
+    Guardado SEGURO:
+      1) Se niega a guardar si la tabla viene vacía y la hoja tiene datos.
+      2) Guarda un respaldo de la versión anterior en la hoja '_backup_<nombre>'.
+      3) Primero ESCRIBE los datos nuevos y recién después limpia lo que sobra
+         (antes se hacía clear() primero: si algo fallaba en medio, quedaba todo vacío).
+    """
+    if df is None or len(df.columns) == 0:
+        raise ValueError("la tabla no tiene columnas; se canceló el guardado para no borrar la hoja")
 
-    for _, row in df_clean.iterrows():
-        clean_row = [_to_native(val) for val in row]
-        rows.append(clean_row)
+    worksheet = _get_ws(sheet_name)
+    old = _retry(worksheet.get_all_values, value_render_option="UNFORMATTED_VALUE")
+    old_rows = len(old)
+    old_cols = max((len(r) for r in old), default=0)
 
-    worksheet.update(rows, value_input_option="RAW")
+    if df.empty and old_rows > 1 and not allow_empty:
+        raise ValueError("la tabla en memoria está vacía pero la hoja tiene datos; se canceló el guardado para no borrarlos")
+
+    rows = [[_to_native(c) for c in df.columns.tolist()]]
+    for _, r in df.astype(object).iterrows():
+        rows.append([_to_native(v) for v in r])
+    n_rows, n_cols = len(rows), len(rows[0])
+
+    # Respaldo de la versión anterior (solo si realmente había datos)
+    if old_rows > 1:
+        bk = _get_ws(f"_backup_{sheet_name}")
+        _ensure_size(bk, old_rows, old_cols)
+        _retry(bk.clear)
+        _retry(bk.update, values=old, range_name="A1", value_input_option="RAW")
+
+    _ensure_size(worksheet, n_rows, n_cols)
+    _retry(worksheet.update, values=rows, range_name="A1", value_input_option="RAW")
+
+    # Limpiar sobrantes (filas/columnas que ya no existen)
+    if old_rows > n_rows:
+        _retry(worksheet.batch_clear, [f"A{n_rows + 1}:{rowcol_to_a1(old_rows, max(old_cols, n_cols))}"])
+    if old_cols > n_cols:
+        _retry(worksheet.batch_clear, [f"{rowcol_to_a1(1, n_cols + 1)}:{rowcol_to_a1(old_rows, old_cols)}"])
+
+def save_sheet(sheet_name, df):
+    if df is None or len(df.columns) == 0:
+        return
+    save_df(df, sheet_name, allow_empty=True)
+
+
+# ---------------------------------------------------------------------------
+# Tabla editable en formulario: NO recarga la app en cada celda editada.
+# Los cambios se envían todos juntos al presionar "Guardar".
+# ---------------------------------------------------------------------------
+def _celdas_iguales(a, b):
+    try:
+        if pd.isna(a) and pd.isna(b):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return a == b
+
+def tabla_editable(name, state_key, sheet_name, label, df_to_show, original_indices,
+                   unlocked, column_config, editable_cols):
+    ver = st.session_state.get(f"_ver_{name}", 0)
+    msg = st.session_state.pop(f"_toast_{name}", None)
+    if msg:
+        st.toast(msg)
+
+    with st.form(f"form_edit_{name}"):
+        edited = st.data_editor(
+            df_to_show,
+            use_container_width=True,
+            num_rows="fixed",
+            disabled=not unlocked,
+            column_config=column_config,
+            hide_index=True,
+            key=f"{name}_editor_v{ver}",
+        )
+        st.caption("Puedes editar varias celdas con calma: nada se guarda ni se recarga hasta que presiones **Guardar**.")
+        col_a, col_b, _ = st.columns([1, 1, 2])
+        guardar = col_a.form_submit_button(f"💾 Guardar cambios {label}", type="primary", disabled=not unlocked)
+        eliminar = col_b.form_submit_button("🗑️ Eliminar seleccionados")
+
+    if guardar:
+        edited_r = edited.reset_index(drop=True)
+        base = df_to_show.reset_index(drop=True)
+        nuevo = st.session_state[state_key].copy()
+        cambios = 0
+        for pos, orig_idx in enumerate(original_indices):
+            for col in editable_cols:
+                nv = edited_r.at[pos, col]
+                ov = base.at[pos, col]
+                if not _celdas_iguales(nv, ov):
+                    nuevo.at[orig_idx, col] = nv
+                    cambios += 1
+        if cambios == 0:
+            st.info("No hay cambios para guardar.")
+        else:
+            try:
+                save_df(nuevo, sheet_name)
+            except Exception as e:
+                st.error(f"❌ No se guardó nada en '{sheet_name}' (la hoja quedó intacta): {e}")
+            else:
+                st.session_state[state_key] = nuevo
+                st.session_state[f"_ver_{name}"] = ver + 1
+                st.session_state[f"_toast_{name}"] = f"✅ {label} guardado correctamente ({cambios} celda(s))"
+                st.rerun()
+
+    if eliminar:
+        sel = edited["Seleccionar"].fillna(False).astype(bool).tolist()
+        idxs = [original_indices[i] for i, v in enumerate(sel) if v]
+        if idxs:
+            st.session_state[f"confirm_del_{name}"] = idxs
+        else:
+            st.warning("No hay filas seleccionadas")
+
+    pend = st.session_state.get(f"confirm_del_{name}")
+    if pend:
+        st.warning(f"¿Estás seguro de eliminar permanentemente **{len(pend)} fila(s)** de la base de datos? "
+                   f"(Se guarda un respaldo de la versión anterior en la hoja '_backup_{sheet_name}')")
+        c1, c2 = st.columns(2)
+        if c1.button("Sí, eliminar", key=f"yes_del_{name}"):
+            nuevo = st.session_state[state_key].drop(pend).reset_index(drop=True)
+            try:
+                save_df(nuevo, sheet_name, allow_empty=True)
+            except Exception as e:
+                st.error(f"❌ No se eliminó nada (la hoja quedó intacta): {e}")
+            else:
+                st.session_state[state_key] = nuevo
+                st.session_state.pop(f"confirm_del_{name}", None)
+                st.session_state[f"_ver_{name}"] = ver + 1
+                st.session_state[f"_toast_{name}"] = "🗑️ Registro eliminado correctamente"
+                st.rerun()
+        if c2.button("Cancelar", key=f"cancel_del_{name}"):
+            st.session_state.pop(f"confirm_del_{name}", None)
+            st.rerun()
 
 def load_df(sheet_name, columns=None):
     df = load_sheet(sheet_name)
@@ -237,8 +359,17 @@ with tab1:
         df_import, metadata = parse_reporte(uploaded_file)
         st.session_state.reception_df = df_import
         st.session_state.reception_metadata = metadata
-        save_reception(df_import, metadata)
-        st.success("✅ Archivo cargado y procesado correctamente")
+        # Guardar en Google Sheets SOLO una vez por archivo (antes se regrababa en cada recarga)
+        file_sig = (uploaded_file.name, uploaded_file.size)
+        if st.session_state.get("_reception_saved_sig") != file_sig:
+            try:
+                save_reception(df_import, metadata)
+                st.session_state["_reception_saved_sig"] = file_sig
+                st.success("✅ Archivo cargado y procesado correctamente")
+            except Exception as e:
+                st.error(f"❌ El archivo se leyó bien pero no se pudo guardar en Google Sheets: {e}")
+        else:
+            st.success("✅ Archivo cargado y procesado correctamente")
     elif "reception_df" in st.session_state:
         df_import = st.session_state.reception_df
         metadata = st.session_state.reception_metadata
@@ -312,60 +443,15 @@ with tab2:
                         st.session_state.show_add_bdb = False
                         st.rerun()
 
-            edited = st.data_editor(
-                df_to_show,
-                use_container_width=True,
-                num_rows="fixed",
-                disabled=not edit_bdb,
+            tabla_editable(
+                name="bdb", state_key="bdb_full_df", sheet_name="productos", label="Identificador",
+                df_to_show=df_to_show, original_indices=original_indices_bdb, unlocked=edit_bdb,
                 column_config={
-                    **{col: st.column_config.TextColumn(width="auto") for col in df_to_show.columns if col != "Seleccionar"},
-                    "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+                **{col: st.column_config.TextColumn(width="auto") for col in df_to_show.columns if col != "Seleccionar"},
+                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
                 },
-                hide_index=True,
-                key="bdb_editor"
+                editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
             )
-            if edit_bdb:
-                if st.button("💾 Guardar cambios Identificador", type="primary", key="save_bdb"):
-                    editor_state = st.session_state.get("bdb_editor", {})
-                    edited_rows = editor_state.get("edited_rows", {})
-                    cols_bdb = [c for c in df_to_show.columns if c != "Seleccionar"]
-                    for str_i, changes in edited_rows.items():
-                        row_i = int(str_i)
-                        if row_i < len(original_indices_bdb):
-                            orig_idx = original_indices_bdb[row_i]
-                            for col, new_val in changes.items():
-                                if col in cols_bdb:
-                                    st.session_state.bdb_full_df.at[orig_idx, col] = new_val
-                    save_df(st.session_state.bdb_full_df, "productos")
-                    st.session_state["_toast_bdb"] = True
-                    st.rerun()
-            if st.session_state.pop("_toast_bdb", False):
-                st.toast("✅ Identificador guardado correctamente", icon="✅")
-
-            if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_bdb"):
-                selected_mask = edited["Seleccionar"] == True
-                if selected_mask.any():
-                    selected_orig = [original_indices_bdb[i] for i, v in enumerate(selected_mask) if v]
-                    st.session_state["confirm_del_bdb"] = True
-                    st.session_state["indices_to_del_bdb"] = selected_orig
-                else:
-                    st.warning("No hay filas seleccionadas")
-            if st.session_state.get("confirm_del_bdb", False):
-                st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_bdb'])} fila(s)** de la base de datos?")
-                col1, col2 = st.columns(2)
-                if col1.button("Sí, eliminar", key="yes_del_bdb"):
-                    st.session_state.bdb_full_df = st.session_state.bdb_full_df.drop(st.session_state["indices_to_del_bdb"]).reset_index(drop=True)
-                    save_df(st.session_state.bdb_full_df, "productos")
-                    del st.session_state["confirm_del_bdb"]
-                    del st.session_state["indices_to_del_bdb"]
-                    st.session_state["_toast_del_bdb"] = True
-                    st.rerun()
-                if col2.button("Cancelar", key="cancel_del_bdb"):
-                    del st.session_state["confirm_del_bdb"]
-                    del st.session_state["indices_to_del_bdb"]
-                    st.rerun()
-            if st.session_state.pop("_toast_del_bdb", False):
-                st.toast("🗑️ Registro eliminado correctamente", icon="🗑️")
 
     with subtab2:
         st.subheader("🔧 Backend Precios")
@@ -403,7 +489,7 @@ with tab2:
         df_to_show = df_to_show.reset_index(drop=True)
         for col in df_to_show.columns:
             if col != "Seleccionar" and col != "Utilidad":
-                df_to_show[col] = df_to_show[col].astype(str)
+                df_to_show[col] = df_to_show[col].fillna("").astype(str).replace({"None": "", "nan": ""})
         df_to_show["Seleccionar"] = False
 
         with st.expander("📋 Ver tabla de códigos disponibles (Márgenes)"):
@@ -446,65 +532,20 @@ with tab2:
                     st.session_state.show_add_backend = False
                     st.rerun()
 
-        edited = st.data_editor(
-            df_to_show,
-            use_container_width=True,
-            num_rows="fixed",
-            disabled=not edit_backend,
+        tabla_editable(
+            name="backend", state_key="backend_df", sheet_name="backend_precios", label="Backend",
+            df_to_show=df_to_show, original_indices=original_indices_backend, unlocked=edit_backend,
             column_config={
-                "COD": st.column_config.TextColumn(width="small"),
-                "Utilidad": st.column_config.NumberColumn("Utilidad (%)", width="small", format="%.1f", disabled=True, help="Calculado automáticamente desde Márgenes"),
-                "Producto": st.column_config.TextColumn(width="large"),
-                "Insumos": st.column_config.TextColumn(width="auto"),
-                "MOD y MOI": st.column_config.TextColumn(width="auto"),
-                "Gastos Venta Variable": st.column_config.TextColumn(width="auto", help="Código(s) de la tabla Costos de Venta, separados por espacio"),
-                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+            "COD": st.column_config.TextColumn(width="small"),
+            "Utilidad": st.column_config.NumberColumn("Utilidad (%)", width="small", format="%.1f", disabled=True, help="Calculado automáticamente desde Márgenes"),
+            "Producto": st.column_config.TextColumn(width="large"),
+            "Insumos": st.column_config.TextColumn(width="auto"),
+            "MOD y MOI": st.column_config.TextColumn(width="auto"),
+            "Gastos Venta Variable": st.column_config.TextColumn(width="auto", help="Código(s) de la tabla Costos de Venta, separados por espacio"),
+            "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
             },
-            hide_index=True,
-            key="backend_editor"
+            editable_cols=["COD", "Producto", "Insumos", "MOD y MOI", "Gastos Venta Variable"],
         )
-        cols_to_save_backend = ["COD", "Producto", "Insumos", "MOD y MOI", "Gastos Venta Variable"]
-        if edit_backend:
-            if st.button("💾 Guardar cambios Backend", type="primary", key="save_backend"):
-                editor_state = st.session_state.get("backend_editor", {})
-                edited_rows = editor_state.get("edited_rows", {})
-                for str_i, changes in edited_rows.items():
-                    row_i = int(str_i)
-                    if row_i < len(original_indices_backend):
-                        orig_idx = original_indices_backend[row_i]
-                        for col, new_val in changes.items():
-                            if col in cols_to_save_backend:
-                                st.session_state.backend_df.at[orig_idx, col] = new_val
-                save_df(st.session_state.backend_df, "backend_precios")
-                st.session_state["_toast_backend"] = True
-                st.rerun()
-        if st.session_state.pop("_toast_backend", False):
-            st.toast("✅ Backend Precios guardado correctamente", icon="✅")
-
-        if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_backend"):
-            selected_mask = edited["Seleccionar"] == True
-            if selected_mask.any():
-                selected_orig = [original_indices_backend[i] for i, v in enumerate(selected_mask) if v]
-                st.session_state["confirm_del_backend"] = True
-                st.session_state["indices_to_del_backend"] = selected_orig
-            else:
-                st.warning("No hay filas seleccionadas")
-        if st.session_state.get("confirm_del_backend", False):
-            st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_backend'])} fila(s)** de la base de datos?")
-            col1, col2 = st.columns(2)
-            if col1.button("Sí, eliminar", key="yes_del_backend"):
-                st.session_state.backend_df = st.session_state.backend_df.drop(st.session_state["indices_to_del_backend"]).reset_index(drop=True)
-                save_df(st.session_state.backend_df, "backend_precios")
-                del st.session_state["confirm_del_backend"]
-                del st.session_state["indices_to_del_backend"]
-                st.session_state["_toast_del_backend"] = True
-                st.rerun()
-            if col2.button("Cancelar", key="cancel_del_backend"):
-                del st.session_state["confirm_del_backend"]
-                del st.session_state["indices_to_del_backend"]
-                st.rerun()
-        if st.session_state.pop("_toast_del_backend", False):
-            st.toast("🗑️ Registro eliminado correctamente", icon="🗑️")
 
     with subtab3:
         st.subheader("📦 Costos")
@@ -543,61 +584,17 @@ with tab2:
                         st.success("Insumo agregado")
                         st.session_state.show_add_insumos = False
                         st.rerun()
-            edited = st.data_editor(
-                df_to_show,
-                use_container_width=True,
-                num_rows="fixed",
-                disabled=not edit_insumos,
+            tabla_editable(
+                name="insumos", state_key="insumos_df", sheet_name="insumos", label="Insumos",
+                df_to_show=df_to_show, original_indices=original_indices_insumos, unlocked=edit_insumos,
                 column_config={
-                    "Código": st.column_config.TextColumn(width="auto"),
-                    "Insumo": st.column_config.TextColumn(width="auto"),
-                    "Costo Neto Unitario": st.column_config.NumberColumn(width="auto", format="$%.2f"),
-                    "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+                "Código": st.column_config.TextColumn(width="auto"),
+                "Insumo": st.column_config.TextColumn(width="auto"),
+                "Costo Neto Unitario": st.column_config.NumberColumn(width="auto", format="$%.2f"),
+                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
                 },
-                hide_index=True,
-                key="insumos_editor"
+                editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
             )
-            if edit_insumos:
-                if st.button("💾 Guardar cambios Insumos", type="primary", key="save_insumos"):
-                    editor_state = st.session_state.get("insumos_editor", {})
-                    edited_rows = editor_state.get("edited_rows", {})
-                    cols_ins = [c for c in df_to_show.columns if c != "Seleccionar"]
-                    for str_i, changes in edited_rows.items():
-                        row_i = int(str_i)
-                        if row_i < len(original_indices_insumos):
-                            orig_idx = original_indices_insumos[row_i]
-                            for col, new_val in changes.items():
-                                if col in cols_ins:
-                                    st.session_state.insumos_df.at[orig_idx, col] = new_val
-                    save_df(st.session_state.insumos_df, "insumos")
-                    st.session_state["_toast_insumos"] = True
-                    st.rerun()
-            if st.session_state.pop("_toast_insumos", False):
-                st.toast("✅ Insumos guardado correctamente", icon="✅")
-            if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_insumos"):
-                selected_mask = edited["Seleccionar"] == True
-                if selected_mask.any():
-                    selected_orig = [original_indices_insumos[i] for i, v in enumerate(selected_mask) if v]
-                    st.session_state["confirm_del_insumos"] = True
-                    st.session_state["indices_to_del_insumos"] = selected_orig
-                else:
-                    st.warning("No hay filas seleccionadas")
-            if st.session_state.get("confirm_del_insumos", False):
-                st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_insumos'])} fila(s)** de la base de datos?")
-                col1, col2 = st.columns(2)
-                if col1.button("Sí, eliminar", key="yes_del_insumos"):
-                    st.session_state.insumos_df = st.session_state.insumos_df.drop(st.session_state["indices_to_del_insumos"]).reset_index(drop=True)
-                    save_df(st.session_state.insumos_df, "insumos")
-                    del st.session_state["confirm_del_insumos"]
-                    del st.session_state["indices_to_del_insumos"]
-                    st.session_state["_toast_del_insumos"] = True
-                    st.rerun()
-                if col2.button("Cancelar", key="cancel_del_insumos"):
-                    del st.session_state["confirm_del_insumos"]
-                    del st.session_state["indices_to_del_insumos"]
-                    st.rerun()
-            if st.session_state.pop("_toast_del_insumos", False):
-                st.toast("🗑️ Insumo eliminado correctamente", icon="🗑️")
 
         with cost_sub2:
             st.subheader("MOD y MOI")
@@ -633,62 +630,18 @@ with tab2:
                         st.success("Registro agregado")
                         st.session_state.show_add_modmoi = False
                         st.rerun()
-            edited = st.data_editor(
-                df_to_show,
-                use_container_width=True,
-                num_rows="fixed",
-                disabled=not edit_modmoi,
+            tabla_editable(
+                name="modmoi", state_key="modmoi_df", sheet_name="modmoi", label="MOD y MOI",
+                df_to_show=df_to_show, original_indices=original_indices_modmoi, unlocked=edit_modmoi,
                 column_config={
-                    "Código": st.column_config.TextColumn(width="auto"),
-                    "Tipo": st.column_config.TextColumn(width="auto"),
-                    "Costo Neto": st.column_config.NumberColumn(width="auto", format="$%.2f"),
-                    "Descripción": st.column_config.TextColumn(width="auto"),
-                    "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+                "Código": st.column_config.TextColumn(width="auto"),
+                "Tipo": st.column_config.TextColumn(width="auto"),
+                "Costo Neto": st.column_config.NumberColumn(width="auto", format="$%.2f"),
+                "Descripción": st.column_config.TextColumn(width="auto"),
+                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
                 },
-                hide_index=True,
-                key="modmoi_editor"
+                editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
             )
-            if edit_modmoi:
-                if st.button("💾 Guardar cambios MOD y MOI", type="primary", key="save_modmoi"):
-                    editor_state = st.session_state.get("modmoi_editor", {})
-                    edited_rows = editor_state.get("edited_rows", {})
-                    cols_mm = [c for c in df_to_show.columns if c != "Seleccionar"]
-                    for str_i, changes in edited_rows.items():
-                        row_i = int(str_i)
-                        if row_i < len(original_indices_modmoi):
-                            orig_idx = original_indices_modmoi[row_i]
-                            for col, new_val in changes.items():
-                                if col in cols_mm:
-                                    st.session_state.modmoi_df.at[orig_idx, col] = new_val
-                    save_df(st.session_state.modmoi_df, "modmoi")
-                    st.session_state["_toast_modmoi"] = True
-                    st.rerun()
-            if st.session_state.pop("_toast_modmoi", False):
-                st.toast("✅ MOD y MOI guardado correctamente", icon="✅")
-            if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_modmoi"):
-                selected_mask = edited["Seleccionar"] == True
-                if selected_mask.any():
-                    selected_orig = [original_indices_modmoi[i] for i, v in enumerate(selected_mask) if v]
-                    st.session_state["confirm_del_modmoi"] = True
-                    st.session_state["indices_to_del_modmoi"] = selected_orig
-                else:
-                    st.warning("No hay filas seleccionadas")
-            if st.session_state.get("confirm_del_modmoi", False):
-                st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_modmoi'])} fila(s)** de la base de datos?")
-                col1, col2 = st.columns(2)
-                if col1.button("Sí, eliminar", key="yes_del_modmoi"):
-                    st.session_state.modmoi_df = st.session_state.modmoi_df.drop(st.session_state["indices_to_del_modmoi"]).reset_index(drop=True)
-                    save_df(st.session_state.modmoi_df, "modmoi")
-                    del st.session_state["confirm_del_modmoi"]
-                    del st.session_state["indices_to_del_modmoi"]
-                    st.session_state["_toast_del_modmoi"] = True
-                    st.rerun()
-                if col2.button("Cancelar", key="cancel_del_modmoi"):
-                    del st.session_state["confirm_del_modmoi"]
-                    del st.session_state["indices_to_del_modmoi"]
-                    st.rerun()
-            if st.session_state.pop("_toast_del_modmoi", False):
-                st.toast("🗑️ MOD/MOI eliminado correctamente", icon="🗑️")
 
         with cost_sub3:
             st.subheader("Costos de Venta")
@@ -727,61 +680,17 @@ with tab2:
                         st.success("Costo de Venta agregado")
                         st.session_state.show_add_gastos_venta = False
                         st.rerun()
-            edited = st.data_editor(
-                df_to_show,
-                use_container_width=True,
-                num_rows="fixed",
-                disabled=not edit_gastos_venta,
+            tabla_editable(
+                name="gastos_venta", state_key="gastos_venta_df", sheet_name="gastos_venta", label="Costos de Venta",
+                df_to_show=df_to_show, original_indices=original_indices_gastos_venta, unlocked=edit_gastos_venta,
                 column_config={
-                    "Código": st.column_config.TextColumn(width="auto"),
-                    "Costo %": st.column_config.NumberColumn("Costo %", width="auto", format="%.2f", help="Ingresa el valor como número (ej: 1.3 = 1.3%)"),
-                    "Descripción": st.column_config.TextColumn(width="auto"),
-                    "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+                "Código": st.column_config.TextColumn(width="auto"),
+                "Costo %": st.column_config.NumberColumn("Costo %", width="auto", format="%.2f", help="Ingresa el valor como número (ej: 1.3 = 1.3%)"),
+                "Descripción": st.column_config.TextColumn(width="auto"),
+                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
                 },
-                hide_index=True,
-                key="gastos_venta_editor"
+                editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
             )
-            if edit_gastos_venta:
-                if st.button("💾 Guardar cambios Costos de Venta", type="primary", key="save_gastos_venta"):
-                    editor_state = st.session_state.get("gastos_venta_editor", {})
-                    edited_rows = editor_state.get("edited_rows", {})
-                    cols_gv = [c for c in df_to_show.columns if c != "Seleccionar"]
-                    for str_i, changes in edited_rows.items():
-                        row_i = int(str_i)
-                        if row_i < len(original_indices_gastos_venta):
-                            orig_idx = original_indices_gastos_venta[row_i]
-                            for col, new_val in changes.items():
-                                if col in cols_gv:
-                                    st.session_state.gastos_venta_df.at[orig_idx, col] = new_val
-                    save_df(st.session_state.gastos_venta_df, "gastos_venta")
-                    st.session_state["_toast_gastos_venta"] = True
-                    st.rerun()
-            if st.session_state.pop("_toast_gastos_venta", False):
-                st.toast("✅ Costos de Venta guardado correctamente", icon="✅")
-            if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_gastos_venta"):
-                selected_mask = edited["Seleccionar"] == True
-                if selected_mask.any():
-                    selected_orig = [original_indices_gastos_venta[i] for i, v in enumerate(selected_mask) if v]
-                    st.session_state["confirm_del_gastos_venta"] = True
-                    st.session_state["indices_to_del_gastos_venta"] = selected_orig
-                else:
-                    st.warning("No hay filas seleccionadas")
-            if st.session_state.get("confirm_del_gastos_venta", False):
-                st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_gastos_venta'])} fila(s)** de la base de datos?")
-                col1, col2 = st.columns(2)
-                if col1.button("Sí, eliminar", key="yes_del_gastos_venta"):
-                    st.session_state.gastos_venta_df = st.session_state.gastos_venta_df.drop(st.session_state["indices_to_del_gastos_venta"]).reset_index(drop=True)
-                    save_df(st.session_state.gastos_venta_df, "gastos_venta")
-                    del st.session_state["confirm_del_gastos_venta"]
-                    del st.session_state["indices_to_del_gastos_venta"]
-                    st.session_state["_toast_del_gastos_venta"] = True
-                    st.rerun()
-                if col2.button("Cancelar", key="cancel_del_gastos_venta"):
-                    del st.session_state["confirm_del_gastos_venta"]
-                    del st.session_state["indices_to_del_gastos_venta"]
-                    st.rerun()
-            if st.session_state.pop("_toast_del_gastos_venta", False):
-                st.toast("🗑️ Costo de Venta eliminado correctamente", icon="🗑️")
 
     with subtab4:
         st.subheader("📏 Márgenes")
@@ -817,61 +726,17 @@ with tab2:
                     st.session_state.show_add_margenes = False
                     st.rerun()
         df_to_show["Margen (%)"] = pd.to_numeric(df_to_show["Margen (%)"], errors="coerce").fillna(0.0)
-        edited = st.data_editor(
-            df_to_show,
-            use_container_width=True,
-            num_rows="fixed",
-            disabled=not edit_margenes,
+        tabla_editable(
+            name="margenes", state_key="margenes_df", sheet_name="margenes", label="Márgenes",
+            df_to_show=df_to_show, original_indices=original_indices_margenes, unlocked=edit_margenes,
             column_config={
-                "Código": st.column_config.TextColumn(width="small"),
-                "Margen (%)": st.column_config.NumberColumn("Margen (%)", width="small", format="%.1f", help="Ingresa el valor como número (ej: 42.5 = 42.5%)"),
-                "Nota": st.column_config.TextColumn(width="large"),
-                "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small")
+            "Código": st.column_config.TextColumn(width="small"),
+            "Margen (%)": st.column_config.NumberColumn("Margen (%)", width="small", format="%.1f", help="Ingresa el valor como número (ej: 42.5 = 42.5%)"),
+            "Nota": st.column_config.TextColumn(width="large"),
+            "Seleccionar": st.column_config.CheckboxColumn("Seleccionar", default=False, width="small"),
             },
-            hide_index=True,
-            key="margenes_editor"
+            editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
         )
-        if edit_margenes:
-            if st.button("💾 Guardar cambios Márgenes", type="primary", key="save_margenes"):
-                editor_state = st.session_state.get("margenes_editor", {})
-                edited_rows = editor_state.get("edited_rows", {})
-                cols_mar = [c for c in df_to_show.columns if c != "Seleccionar"]
-                for str_i, changes in edited_rows.items():
-                    row_i = int(str_i)
-                    if row_i < len(original_indices_margenes):
-                        orig_idx = original_indices_margenes[row_i]
-                        for col, new_val in changes.items():
-                            if col in cols_mar:
-                                st.session_state.margenes_df.at[orig_idx, col] = new_val
-                save_df(st.session_state.margenes_df, "margenes")
-                st.session_state["_toast_margenes"] = True
-                st.rerun()
-        if st.session_state.pop("_toast_margenes", False):
-            st.toast("✅ Márgenes guardado correctamente", icon="✅")
-        if st.button("🗑️ Eliminar seleccionados", type="secondary", key="del_btn_margenes"):
-            selected_mask = edited["Seleccionar"] == True
-            if selected_mask.any():
-                selected_orig = [original_indices_margenes[i] for i, v in enumerate(selected_mask) if v]
-                st.session_state["confirm_del_margenes"] = True
-                st.session_state["indices_to_del_margenes"] = selected_orig
-            else:
-                st.warning("No hay filas seleccionadas")
-        if st.session_state.get("confirm_del_margenes", False):
-            st.warning(f"¿Estás seguro de eliminar permanentemente **{len(st.session_state['indices_to_del_margenes'])} fila(s)** de la base de datos?")
-            col1, col2 = st.columns(2)
-            if col1.button("Sí, eliminar", key="yes_del_margenes"):
-                st.session_state.margenes_df = st.session_state.margenes_df.drop(st.session_state["indices_to_del_margenes"]).reset_index(drop=True)
-                save_df(st.session_state.margenes_df, "margenes")
-                del st.session_state["confirm_del_margenes"]
-                del st.session_state["indices_to_del_margenes"]
-                st.session_state["_toast_del_margenes"] = True
-                st.rerun()
-            if col2.button("Cancelar", key="cancel_del_margenes"):
-                del st.session_state["confirm_del_margenes"]
-                del st.session_state["indices_to_del_margenes"]
-                st.rerun()
-        if st.session_state.pop("_toast_del_margenes", False):
-            st.toast("🗑️ Margen eliminado correctamente", icon="🗑️")
 
 with tab3:
     st.subheader("💰 Precios de Venta")
