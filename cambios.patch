@@ -1595,7 +1595,7 @@ index 5acd5ae..f960c62 100644
 +    with open("Configuracion_app.py", "r", encoding="utf-8") as f:
 +        exec(f.read())
 diff --git a/Produccion_app.py b/Produccion_app.py
-index 2046926..1cfc82d 100644
+index 2046926..d363ae2 100644
 --- a/Produccion_app.py
 +++ b/Produccion_app.py
 @@ -6,12 +6,16 @@ from zoneinfo import ZoneInfo
@@ -1615,7 +1615,7 @@ index 2046926..1cfc82d 100644
  
  
  # ===================== Google Sheets =====================
-@@ -458,9 +462,360 @@ def vista_config():
+@@ -458,9 +462,380 @@ def vista_config():
          st.success("Configuración guardada.")
  
  
@@ -1671,7 +1671,7 @@ index 2046926..1cfc82d 100644
 +        if ckg <= 0:
 +            continue
 +        vistos.add(lote)
-+        etiqueta = f"{lote} · llegó {r['fecha_llegada']}" + (f" · ${ckg:,.0f}/kg".replace(",", ".") if ES_ADMIN else "")
++        etiqueta = lote
 +        out.append((etiqueta, lote, ckg))
 +    return out
 +
@@ -1749,6 +1749,8 @@ index 2046926..1cfc82d 100644
 +
 +
 +def vista_mix():
++    st.markdown("<style>[data-testid='stVerticalBlockBorderWrapper']{padding:0.35rem 0.7rem} "
++                "div[data-testid='stVerticalBlock']{gap:0.35rem}</style>", unsafe_allow_html=True)
 +    st.markdown("##### 🥣 Armar un mix")
 +    st.caption("Elige el mix y los kg, asigna de qué lote y de dónde sale cada ingrediente (abiertos o stock). "
 +               "Escribe los kg a producir: la app calcula cuánto lleva de cada ingrediente y de dónde sale. Al registrar se descuenta del stock y de los abiertos; luego lo envías a Lista de Precios para sacar la etiqueta.")
@@ -1763,10 +1765,10 @@ index 2046926..1cfc82d 100644
 +        st.info("Aún no hay recetas. Defínelas en el módulo ⚙️ Configuración → Procesados.")
 +    else:
 +        mixes = sorted(rec["Producto"].unique())
-+        c1, c2, c3 = st.columns([3, 1.5, 2])
++        c1, c2, _ = st.columns([3, 1.6, 3.4])
 +        mix = c1.selectbox("Mix", mixes, index=None, placeholder="Elige el mix a preparar…", key="mix_sel")
 +        kg_tot = c2.number_input("Kg a producir", min_value=0.0, value=0.0, step=1.0, key="mix_kg")
-+        fecha = c3.date_input("Fecha", value=HOY, format="DD/MM/YYYY", key="mix_fecha")
++        fecha = HOY                      # el mix siempre se registra con la fecha de hoy
 +        if mix and kg_tot > 0:
 +            _armar_mix(mix, kg_tot, fecha, rec[rec["Producto"] == mix])
 +
@@ -1830,26 +1832,27 @@ index 2046926..1cfc82d 100644
 +
 +    st.markdown(f"**{mix}** · {pc.fmt(kg_tot)} kg")
 +
-+    for ri in ings:
-+        ing, pct = ri.Ingrediente, float(ri.Porcentaje)
-+        req = round(kg_tot * pct / 100, 3)
-+        req_total += req
-+        bn = cc.norm(ing)
-+        madres = [m for m in todas if _norm_base(m) == bn]
-+        lotes = _lotes_de(bn, detalle, fsub)
-+        lote_lbl = {e: (l, c) for e, l, c in lotes}
-+        etiquetas = [e for e, _, _ in lotes]
-+        with st.container(border=True):
-+            top = st.container()
-+            if not madres:
-+                top.markdown(f"🔴 **{ing}** · **{pc.fmt(req)} kg**")
-+                st.error(f"«{ing}» no existe en productos/stock. Avisa al administrador.")
-+                problemas.append(f"{ing}: no existe en productos/stock")
-+                continue
-+            if not lotes:
-+                top.markdown(f"🔴 **{ing}** · **{pc.fmt(req)} kg**")
-+                st.error("Este ingrediente no tiene ningún lote recepcionado. Avisa al administrador.")
-+                problemas.append(f"{ing}: sin lote recepcionado")
++    W = [3.0, 1.0, 4.6, 2.2, 1.1]
++    with st.container(border=True):
++        h = st.columns(W)
++        for c, txt in zip(h, ["Ingrediente", "Kg", "Sale de (automático)", "Lote", "Varios"]):
++            c.caption(f"**{txt}**")
++        for ri in ings:
++            ing, pct = ri.Ingrediente, float(ri.Porcentaje)
++            req = round(kg_tot * pct / 100, 3)
++            req_total += req
++            bn = cc.norm(ing)
++            madres = [m for m in todas if _norm_base(m) == bn]
++            lotes = _lotes_de(bn, detalle, fsub)
++            lote_lbl = {e: (l, c) for e, l, c in lotes}
++            etiquetas = [e for e, _, _ in lotes]
++            f = st.columns(W, vertical_alignment="center")
++            if not madres or not lotes:
++                f[0].markdown(f"🔴 **{ing}**")
++                f[1].markdown(f"**{pc.fmt(req)}**")
++                msg = "no existe en productos/stock" if not madres else "sin lote recepcionado"
++                f[2].markdown(f"<span style='color:#c0392b;font-size:0.85rem'>⚠️ {msg} — avisa al administrador</span>", unsafe_allow_html=True)
++                problemas.append(f"{ing}: {msg}")
 +                continue
 +
 +            # ---- de dónde sale (automático): primero abiertos, después stock ----
@@ -1863,48 +1866,55 @@ index 2046926..1cfc82d 100644
 +                    rest[k] -= q
 +                    falta -= q
 +                    consumo.append({"ingrediente": ing, "origen": k[0], "madre": k[1], "kg": q})
-+                    partes.append(f"{'📦 abierto' if k[0] == 'Abierto' else '🏬 stock'} {pc.fmt(q)} kg ({k[1]})")
++                    partes.append(f"{'📦' if k[0] == 'Abierto' else '🏬'} {pc.fmt(q)} kg {'abierto' if k[0] == 'Abierto' else 'stock'}")
 +            falta = round(falta, 3)
 +
 +            # ---- lote (para costos): uno solo, o varios con kg manual ----
 +            base = f"mix_{mix}_{ing}_{kg_tot}"
-+            multi = st.checkbox("Uso más de un lote", key=f"{base}_multi")
++            multi = f[4].checkbox("Varios", key=f"{base}_multi", label_visibility="collapsed", help="Marca si usas más de un lote de este ingrediente")
 +            asignado = req
 +            if not multi:
-+                l_sel = st.selectbox("Lote", etiquetas, key=f"{base}_l0")
++                l_sel = f[3].selectbox("Lote", etiquetas, key=f"{base}_l0", label_visibility="collapsed")
 +                lotes_uso.append({"ingrediente": ing, "lote": lote_lbl[l_sel][0], "kg": req, "costo_kg": float(lote_lbl[l_sel][1])})
 +            else:
++                f[3].caption("↓ por lote")
 +                nl = st.session_state.setdefault(f"{base}_n", 2)
 +                asignado = 0.0
 +                for j in range(nl):
-+                    c1, c2 = st.columns([4, 2], vertical_alignment="bottom")
-+                    l_sel = c1.selectbox(f"Lote {j + 1}", etiquetas, index=min(j, len(etiquetas) - 1), key=f"{base}_l{j}")
-+                    kg = c2.number_input(f"Kg del lote {j + 1}", min_value=0.0, value=float(req) if j == 0 else 0.0, step=0.5, format="%.2f", key=f"{base}_k{j}")
++                    g = st.columns(W, vertical_alignment="center")
++                    g[0].caption(f"↳ lote {j + 1}")
++                    kg = g[1].number_input(f"Kg lote {j + 1}", min_value=0.0, value=float(req) if j == 0 else 0.0, step=0.5,
++                                           format="%.2f", key=f"{base}_k{j}", label_visibility="collapsed")
++                    l_sel = g[3].selectbox(f"Lote {j + 1}", etiquetas, index=min(j, len(etiquetas) - 1), key=f"{base}_l{j}",
++                                           label_visibility="collapsed")
 +                    asignado += kg
 +                    if kg > 0:
 +                        lotes_uso.append({"ingrediente": ing, "lote": lote_lbl[l_sel][0], "kg": float(kg), "costo_kg": float(lote_lbl[l_sel][1])})
-+                b1, b2, _ = st.columns([1.6, 1.6, 6])
-+                if b1.button("➕ Otro lote", key=f"{base}_add"):
-+                    st.session_state[f"{base}_n"] = nl + 1
-+                    st.rerun()
-+                if nl > 2 and b2.button("➖ Quitar", key=f"{base}_del"):
-+                    st.session_state[f"{base}_n"] = nl - 1
-+                    st.rerun()
++                    if j == nl - 1:
++                        if g[2].button("➕ lote", key=f"{base}_add"):
++                            st.session_state[f"{base}_n"] = nl + 1
++                            st.rerun()
++                        if nl > 2 and g[4].button("➖", key=f"{base}_del"):
++                            st.session_state[f"{base}_n"] = nl - 1
++                            st.rerun()
 +                asignado = round(asignado, 3)
 +
-+            # ---- estado de la tarjeta ----
++            # ---- estado de la fila ----
 +            lote_ok = abs(asignado - req) <= 0.01
 +            if falta > 0.01:
-+                top.markdown(f"🔴 **{ing}** · necesitas **{pc.fmt(req)} kg** · en stock/abiertos faltan **{pc.fmt(falta)} kg**")
++                icono = "🔴"
++                partes.append(f"<b style='color:#c0392b'>faltan {pc.fmt(falta)} kg</b>")
 +                problemas.append(f"{ing}: no alcanza el stock (faltan {pc.fmt(falta)} kg)")
 +            elif not lote_ok:
-+                top.markdown(f"{'🔴' if asignado < req else '🟠'} **{ing}** · necesitas **{pc.fmt(req)} kg** · "
-+                             f"lotes {'faltan' if asignado < req else 'sobran'} **{pc.fmt(abs(req - asignado))} kg**")
++                icono = "🔴" if asignado < req else "🟠"
++                partes.append(f"<b style='color:#c0392b'>lotes {'faltan' if asignado < req else 'sobran'} {pc.fmt(abs(req - asignado))} kg</b>")
 +                problemas.append(f"{ing}: los kg por lote no suman {pc.fmt(req)} kg")
 +            else:
++                icono = "✅"
 +                n_ok += 1
-+                top.markdown(f"✅ **{ing}** · **{pc.fmt(req)} kg**")
-+            st.caption("Sale de: " + (" + ".join(partes) if partes else "— (sin stock ni abiertos)"))
++            f[0].markdown(f"{icono} **{ing}**")
++            f[1].markdown(f"**{pc.fmt(req)}**")
++            f[2].markdown(f"<span style='font-size:0.85rem'>{'  ·  '.join(partes) if partes else '—'}</span>", unsafe_allow_html=True)
 +            ok_total += max(0.0, min(req - falta, asignado))
 +
 +    pct = (ok_total / req_total) if req_total > 0 else 0.0
@@ -1938,12 +1948,15 @@ index 2046926..1cfc82d 100644
 +        if not prod_precio:
 +            st.error("Este mix no está en la hoja de productos. Avisa al administrador para poder registrarlo.")
 +
-+    # ---- círculo de progreso + botón ----
-+    cc1, cc2, cc3 = st.columns([0.9, 3.6, 6], vertical_alignment="center")
++    # ---- círculo de progreso + mix y lote + botón ----
++    cc1, cc2, cc3 = st.columns([0.9, 3.4, 4.4], vertical_alignment="center")
 +    cc1.markdown(_circulo(pct), unsafe_allow_html=True)
-+    registrar = cc2.button("✅ Registrar mix", type="primary", disabled=not (completo and prod_precio), key="mix_registrar",
-+                           use_container_width=True, help="Descuenta del stock y de los abiertos. Se activa al llegar al 100 %.")
-+    cc3.caption(f"Lote del mix: **{lote_mix}**" if completo else ("Falta resolver: " + " · ".join(problemas) if problemas else "Completa los ingredientes."))
++    cc2.markdown(f"**{mix}**  \n<span style='font-size:0.85rem'>Lote: <b>{lote_mix}</b> · {pc.fmt(kg_tot)} kg</span>", unsafe_allow_html=True)
++    registrar = cc3.button(f"✅ Registrar y Enviar a Lista de Precios ({lote_mix})", type="primary",
++                           disabled=not (completo and prod_precio), key="mix_registrar", use_container_width=True,
++                           help="Descuenta del stock y de los abiertos y envía el lote a Lista de Precios. Se activa al llegar al 100 %.")
++    if not completo and problemas:
++        st.caption("Falta resolver: " + " · ".join(problemas))
 +    if not registrar:
 +        return
 +
@@ -1963,10 +1976,17 @@ index 2046926..1cfc82d 100644
 +        return
 +    try:
 +        _aplicar_descuentos(desc, -1)
-+        st.session_state["mix_msg"] = f"✅ Mix {mix} registrado (lote {lote_mix}) y descontado del stock y de los abiertos. Ya puedes enviarlo a Lista de Precios abajo."
 +    except Exception as e:
 +        st.session_state["mix_msg"] = (f"❌ El mix {mix} quedó registrado pero falló el descuento de stock/abiertos ({e}). "
-+                                      "Usa «Anular y devolver» y vuelve a registrarlo.")
++                                      "Usa «Anular y devolver» en la lista de abajo y vuelve a registrarlo.")
++        st.rerun()
++    try:
++        lote_env, n_env = _enviar_mix(reg)
++        _set_estado_mix(reg["ID"], Estado="enviado", Enviado=datetime.now(TZ).strftime("%Y-%m-%d %H:%M"))
++        st.session_state["mix_msg"] = f"✅ Mix {mix} registrado y enviado a Lista de Precios (lote {lote_env}). Ya puedes sacar la etiqueta."
++    except Exception as e:
++        st.session_state["mix_msg"] = (f"⚠️ Mix {mix} registrado y descontado, pero NO se pudo enviar a Lista de Precios ({e}). "
++                                      "Usa «Enviar a Lista de Precios» en la lista de abajo para reintentar.")
 +    st.rerun()
 +
 +
