@@ -1,23 +1,3 @@
-From e57bfa12601d0cda6f335c5a5676115b09d89d69 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Fri, 11 Dec 2026 18:53:14 -0300
-Subject: [PATCH] =?UTF-8?q?Producci=C3=B3n:=20pesta=C3=B1a=20Mix;=20precio?=
- =?UTF-8?q?s=5Fcore=20compartido;=20m=C3=B3dulo=20Configuraci=C3=B3n?=
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
-
----
- Calculadora_Precios_app.py | 605 ++-----------------------------
- Compras_app.py             | 133 +------
- Configuracion_app.py       | 711 +++++++++++++++++++++++++++++++++++++
- La_Trilla_app.py           |  10 +-
- Produccion_app.py          | 316 ++++++++++++++++-
- precios_core.py            | 292 +++++++++++++++
- 6 files changed, 1367 insertions(+), 700 deletions(-)
- create mode 100644 Configuracion_app.py
- create mode 100644 precios_core.py
-
 diff --git a/Calculadora_Precios_app.py b/Calculadora_Precios_app.py
 index 524a2ec..9a7517e 100644
 --- a/Calculadora_Precios_app.py
@@ -1615,7 +1595,7 @@ index 5acd5ae..f960c62 100644
 +    with open("Configuracion_app.py", "r", encoding="utf-8") as f:
 +        exec(f.read())
 diff --git a/Produccion_app.py b/Produccion_app.py
-index 2046926..fa20b43 100644
+index 2046926..b5eec1a 100644
 --- a/Produccion_app.py
 +++ b/Produccion_app.py
 @@ -6,12 +6,16 @@ from zoneinfo import ZoneInfo
@@ -1635,7 +1615,7 @@ index 2046926..fa20b43 100644
  
  
  # ===================== Google Sheets =====================
-@@ -458,9 +462,319 @@ def vista_config():
+@@ -458,9 +462,362 @@ def vista_config():
          st.success("Configuración guardada.")
  
  
@@ -1691,7 +1671,8 @@ index 2046926..fa20b43 100644
 +        if ckg <= 0:
 +            continue
 +        vistos.add(lote)
-+        out.append((f"{lote} · llegó {r['fecha_llegada']} · ${ckg:,.0f}/kg".replace(",", "."), lote, ckg))
++        etiqueta = f"{lote} · llegó {r['fecha_llegada']}" + (f" · ${ckg:,.0f}/kg".replace(",", ".") if ES_ADMIN else "")
++        out.append((etiqueta, lote, ckg))
 +    return out
 +
 +
@@ -1770,7 +1751,7 @@ index 2046926..fa20b43 100644
 +def vista_mix():
 +    st.markdown("##### 🥣 Armar un mix")
 +    st.caption("Elige el mix y los kg, asigna de qué lote y de dónde sale cada ingrediente (abiertos o stock). "
-+               "Al registrar se descuenta del stock y de los abiertos, y queda listo para enviar a Lista de Precios con el precio calculado igual que en la Calculadora.")
++               "Escribe los kg a producir: la app calcula cuánto lleva de cada ingrediente y de dónde sale. Al registrar se descuenta del stock y de los abiertos; luego lo envías a Lista de Precios para sacar la etiqueta.")
 +    msg = st.session_state.pop("mix_msg", None)
 +    if msg:
 +        (st.success if msg.startswith("✅") else st.error)(msg)
@@ -1798,8 +1779,9 @@ index 2046926..fa20b43 100644
 +        icono = {"armado": "🟡", "enviado": "✅", "anulado": "⚪"}[r["Estado"]]
 +        with st.container(border=True):
 +            a, b, c = st.columns([5, 2.2, 2.2], vertical_alignment="center")
-+            a.markdown(f"{icono} **{r['Mix']}** · lote **{r['Lote']}** · {pc.fmt(pc._num(r['Kg']))} kg · "
-+                       f"${pc._num(r['Costo_kg']):,.0f}/kg".replace(",", ".") + f"  \n<span style='font-size:0.8rem;opacity:.7'>"
++            a.markdown(f"{icono} **{r['Mix']}** · lote **{r['Lote']}** · {pc.fmt(pc._num(r['Kg']))} kg"
++                       + (f" · ${pc._num(r['Costo_kg']):,.0f}/kg".replace(",", ".") if ES_ADMIN else "")
++                       + f"  \n<span style='font-size:0.8rem;opacity:.7'>"
 +                       f"{r['Fecha']} {r['Hora']} · {r['Estado']}{(' ' + r['Enviado']) if r['Enviado'] else ''}</span>", unsafe_allow_html=True)
 +            if r["Estado"] == "armado":
 +                if b.button("📤 Enviar a Lista de Precios", key=f"mix_env_{r['ID']}", use_container_width=True, type="primary"):
@@ -1821,6 +1803,16 @@ index 2046926..fa20b43 100644
 +                    st.rerun()
 +
 +
++def _barra(pct, texto):
++    hue = int(120 * min(1.0, pct))                         # rojo (0) -> verde (120)
++    st.markdown(
++        f"<div style='font-size:0.95rem;margin:2px 0 4px'>{'🟢' if pct >= 0.999 else '🔴' if pct < 0.34 else '🟠'} {texto} "
++        f"<b style='color:hsl({hue},70%,40%)'>({round(pct * 100)}%)</b></div>"
++        f"<div style='background:#e9ecef;border-radius:8px;height:16px;overflow:hidden;margin-bottom:10px'>"
++        f"<div style='width:{round(pct * 100)}%;height:100%;background:hsl({hue},70%,45%);border-radius:8px;transition:width .4s,background .4s'></div></div>",
++        unsafe_allow_html=True)
++
++
 +def _armar_mix(mix, kg_tot, fecha, rec_mix):
 +    env2madre, madre_kg = mapa()
 +    parc = parciales_dict(fresco=False)
@@ -1828,100 +1820,130 @@ index 2046926..fa20b43 100644
 +    fsub = _factores_sub()
 +    detalle = leer("historial_detalle", ["lote", "fecha_llegada", "Productos", "Costo Factor"], fresco=False)
 +    todas = sorted(set(madre_kg) | set(stock) | set(parc))
-+    filas_ok, errores, lineas = True, [], []
++    consumo, lotes_uso, problemas, n_ok, req_total, ok_total = [], [], [], 0, 0.0, 0.0
++    ings = list(rec_mix.itertuples())
++    rest = {}                      # kg aún disponibles por (origen, producto), compartido entre ingredientes
 +
-+    st.markdown(f"**Receta de {mix}** — {pc.fmt(kg_tot)} kg")
-+    for _, ri in rec_mix.iterrows():
-+        ing, pct = ri["Ingrediente"], float(ri["Porcentaje"])
++    barra = st.empty()             # se llena al final, cuando ya se sabe cuánto falta
++    st.markdown(f"**{mix}** · {pc.fmt(kg_tot)} kg")
++
++    for ri in ings:
++        ing, pct = ri.Ingrediente, float(ri.Porcentaje)
 +        req = round(kg_tot * pct / 100, 3)
++        req_total += req
 +        bn = cc.norm(ing)
 +        madres = [m for m in todas if _norm_base(m) == bn]
 +        lotes = _lotes_de(bn, detalle, fsub)
-+        disp = _disponibles(madres, parc, stock, madre_kg)
 +        lote_lbl = {e: (l, c) for e, l, c in lotes}
++        etiquetas = [e for e, _, _ in lotes]
 +        with st.container(border=True):
-+            st.markdown(f"**{ing}** · necesitas **{pc.fmt(req)} kg** ({pct:g} %)")
++            top = st.container()
 +            if not madres:
-+                st.error(f"No encontré en productos/stock ningún producto cuyo nombre base sea «{ing}».")
-+                filas_ok = False
++                top.markdown(f"🔴 **{ing}** · **{pc.fmt(req)} kg**")
++                st.error(f"«{ing}» no existe en productos/stock. Avisa al administrador.")
++                problemas.append(f"{ing}: no existe en productos/stock")
 +                continue
-+            st.caption("Disponible: " + " · ".join(f"{m} → abierto {pc.fmt(disp[('Abierto', m)])} kg, stock {pc.fmt(disp[('Stock', m)])} kg" for m in madres))
-+            # fila inicial: primero abiertos, luego stock
-+            ini, falta = [], req
-+            for origen in ("Abierto", "Stock"):
-+                for m in madres:
-+                    q = min(falta, disp[(origen, m)])
-+                    if q > 1e-6:
-+                        ini.append({"Origen": origen, "Producto": m, "Lote": lotes[0][0] if lotes else "", "Kg": round(q, 3)})
-+                        falta -= q
-+            if not ini:
-+                ini = [{"Origen": "Stock", "Producto": madres[0], "Lote": lotes[0][0] if lotes else "", "Kg": 0.0}]
-+            ed = st.data_editor(
-+                pd.DataFrame(ini), num_rows="dynamic", hide_index=True, use_container_width=True,
-+                key=f"mix_ed_{mix}_{ing}_{kg_tot}",
-+                column_config={
-+                    "Origen": st.column_config.SelectboxColumn("Origen", options=["Abierto", "Stock"], required=True),
-+                    "Producto": st.column_config.SelectboxColumn("Producto", options=madres, required=True),
-+                    "Lote": st.column_config.SelectboxColumn("Lote (costo)", options=[e for e, _, _ in lotes], required=True),
-+                    "Kg": st.column_config.NumberColumn("Kg", min_value=0.0, step=0.5, format="%.2f", required=True)})
-+            ed = ed.dropna(subset=["Origen", "Producto", "Lote"])
-+            ed["Kg"] = pd.to_numeric(ed["Kg"], errors="coerce").fillna(0.0)
-+            ed = ed[ed["Kg"] > 0]
-+            suma = round(float(ed["Kg"].sum()), 3)
 +            if not lotes:
-+                st.error("No encontré lotes con costo para este ingrediente en el historial. Revisa que esté recepcionado en la Calculadora.")
-+                filas_ok = False
-+            elif abs(suma - req) > 0.01:
-+                st.warning(f"Asignaste {pc.fmt(suma)} kg de {pc.fmt(req)} kg ({'faltan' if suma < req else 'sobran'} {pc.fmt(abs(req - suma))} kg).")
-+                filas_ok = False
-+            else:
-+                st.success(f"✅ {pc.fmt(suma)} kg asignados")
-+            for r in ed.itertuples():
-+                lote, ckg = lote_lbl.get(r.Lote, ("", 0.0))
-+                lineas.append({"ingrediente": ing, "origen": r.Origen, "madre": r.Producto, "lote": lote, "kg": float(r.Kg), "costo_kg": float(ckg)})
++                top.markdown(f"🔴 **{ing}** · **{pc.fmt(req)} kg**")
++                st.error("Este ingrediente no tiene ningún lote recepcionado. Avisa al administrador.")
++                problemas.append(f"{ing}: sin lote recepcionado")
++                continue
 +
-+    # disponibilidad global (un mismo producto puede repetirse entre ingredientes o filas)
-+    usado = {}
-+    for l in lineas:
-+        usado[(l["origen"], l["madre"])] = usado.get((l["origen"], l["madre"]), 0.0) + l["kg"]
-+    disp_all = _disponibles(sorted({m for (_, m) in usado}), parc, stock, madre_kg)
-+    for k, u in usado.items():
-+        if u > disp_all.get(k, 0.0) + 0.01:
-+            errores.append(f"{k[1]} ({k[0].lower()}): usas {pc.fmt(u)} kg y hay {pc.fmt(disp_all.get(k, 0.0))} kg.")
-+    for l in lineas:
-+        if l["costo_kg"] <= 0:
-+            errores.append(f"{l['ingrediente']}: falta el lote con costo.")
-+            break
-+    if errores:
-+        filas_ok = False
-+        st.error("\n\n".join(errores))
-+    if not filas_ok or not lineas:
-+        st.info("Completa todos los ingredientes para ver el costo y el precio.")
++            # ---- de dónde sale (automático): primero abiertos, después stock ----
++            for k, v in _disponibles(madres, parc, stock, madre_kg).items():
++                rest.setdefault(k, v)
++            origenes = sorted((k for k in rest if k[1] in madres), key=lambda k: (k[0] != "Abierto", k[1]))
++            falta, partes = req, []
++            for k in origenes:
++                q = round(min(falta, max(0.0, rest[k])), 3)
++                if q > 1e-6:
++                    rest[k] -= q
++                    falta -= q
++                    consumo.append({"ingrediente": ing, "origen": k[0], "madre": k[1], "kg": q})
++                    partes.append(f"{'📦 abierto' if k[0] == 'Abierto' else '🏬 stock'} {pc.fmt(q)} kg ({k[1]})")
++            falta = round(falta, 3)
++
++            # ---- lote (para costos): uno solo, o varios con kg manual ----
++            base = f"mix_{mix}_{ing}_{kg_tot}"
++            multi = st.checkbox("Uso más de un lote", key=f"{base}_multi")
++            asignado = req
++            if not multi:
++                l_sel = st.selectbox("Lote", etiquetas, key=f"{base}_l0")
++                lotes_uso.append({"ingrediente": ing, "lote": lote_lbl[l_sel][0], "kg": req, "costo_kg": float(lote_lbl[l_sel][1])})
++            else:
++                nl = st.session_state.setdefault(f"{base}_n", 2)
++                asignado = 0.0
++                for j in range(nl):
++                    c1, c2 = st.columns([4, 2], vertical_alignment="bottom")
++                    l_sel = c1.selectbox(f"Lote {j + 1}", etiquetas, index=min(j, len(etiquetas) - 1), key=f"{base}_l{j}")
++                    kg = c2.number_input(f"Kg del lote {j + 1}", min_value=0.0, value=float(req) if j == 0 else 0.0, step=0.5, format="%.2f", key=f"{base}_k{j}")
++                    asignado += kg
++                    if kg > 0:
++                        lotes_uso.append({"ingrediente": ing, "lote": lote_lbl[l_sel][0], "kg": float(kg), "costo_kg": float(lote_lbl[l_sel][1])})
++                b1, b2, _ = st.columns([1.6, 1.6, 6])
++                if b1.button("➕ Otro lote", key=f"{base}_add"):
++                    st.session_state[f"{base}_n"] = nl + 1
++                    st.rerun()
++                if nl > 2 and b2.button("➖ Quitar", key=f"{base}_del"):
++                    st.session_state[f"{base}_n"] = nl - 1
++                    st.rerun()
++                asignado = round(asignado, 3)
++
++            # ---- estado de la tarjeta ----
++            lote_ok = abs(asignado - req) <= 0.01
++            if falta > 0.01:
++                top.markdown(f"🔴 **{ing}** · necesitas **{pc.fmt(req)} kg** · en stock/abiertos faltan **{pc.fmt(falta)} kg**")
++                problemas.append(f"{ing}: no alcanza el stock (faltan {pc.fmt(falta)} kg)")
++            elif not lote_ok:
++                top.markdown(f"{'🔴' if asignado < req else '🟠'} **{ing}** · necesitas **{pc.fmt(req)} kg** · "
++                             f"lotes {'faltan' if asignado < req else 'sobran'} **{pc.fmt(abs(req - asignado))} kg**")
++                problemas.append(f"{ing}: los kg por lote no suman {pc.fmt(req)} kg")
++            else:
++                n_ok += 1
++                top.markdown(f"✅ **{ing}** · **{pc.fmt(req)} kg**")
++            st.caption("Sale de: " + (" + ".join(partes) if partes else "— (sin stock ni abiertos)"))
++            ok_total += max(0.0, min(req - falta, asignado))
++
++    pct = (ok_total / req_total) if req_total > 0 else 0.0
++    completo = (n_ok == len(ings)) and not problemas
++    with barra.container():
++        _barra(1.0 if completo else min(pct, 0.95), f"{n_ok} de {len(ings)} ingredientes completos")
++        if problemas:
++            st.warning("Falta resolver: " + " · ".join(problemas))
++    if not completo:
++        st.button("✅ Registrar mix", disabled=True, key="mix_registrar_off", help="Se activa cuando la barra llega al 100 %.")
 +        return
 +
-+    kg_ing = sum(l["kg"] for l in lineas)
-+    costo_total = sum(l["kg"] * l["costo_kg"] for l in lineas)
-+    costo_kg = costo_total / kg_tot
-+    st.markdown(f"##### 💰 Costo del mix: **${costo_kg:,.0f}/kg**  ·  ${costo_total:,.0f} en materias primas".replace(",", "."))
-+
++    # ---- datos del mix ----
 +    bdb = _cfg_precios()["bdb_full_df"]
 +    opciones = [str(x).strip() for x in bdb["PRODUCTO"].dropna()] if "PRODUCTO" in bdb.columns else []
 +    sug = [o for o in opciones if _norm_base(o) == cc.norm(mix)] or [o for o in opciones if cc.norm(mix) in cc.norm(o)]
 +    c1, c2 = st.columns([3, 2])
-+    prod_precio = c1.selectbox("Producto en la hoja «productos» (para calcular el precio)", sug + [o for o in opciones if o not in sug],
-+                               key=f"mix_prd_{mix}")
++    if ES_ADMIN:
++        prod_precio = c1.selectbox("Producto en la hoja «productos» (para calcular el precio)", sug + [o for o in opciones if o not in sug],
++                                   key=f"mix_prd_{mix}")
++    else:
++        prod_precio = sug[0] if sug else None
++        if not prod_precio:
++            st.error("Este mix no está en la hoja de productos. Avisa al administrador para poder registrarlo.")
++            return
 +    lote_mix = c2.text_input("Lote del mix", value=f"MIX-{cc.norm(mix)[:6].upper().replace(' ', '')}-{fecha:%d%m%y}", key=f"mix_lote_{mix}_{fecha}")
 +    if not prod_precio or not lote_mix.strip():
 +        return
-+    try:
-+        df = _precio_mix(prod_precio, lote_mix.strip(), kg_tot, costo_kg)
-+        st.dataframe(df[["Subproducto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado",
-+                         "Margen Real", "Redondeo", "Precio KG"]], hide_index=True, use_container_width=True)
-+        if (df["Subproducto"] == "No encontrado").any():
-+            st.warning("Ese producto no está en la hoja productos con ese nombre exacto.")
-+    except Exception as e:
-+        st.error(f"No pude calcular el precio: {e}")
-+        return
++
++    costo_total = sum(l["kg"] * l["costo_kg"] for l in lotes_uso)
++    costo_kg = costo_total / kg_tot
++    if ES_ADMIN:                                                  # costos y precios: solo administrador
++        st.markdown(f"##### 💰 Costo del mix: **${costo_kg:,.0f}/kg**  ·  ${costo_total:,.0f} en materias primas".replace(",", "."))
++        try:
++            df = _precio_mix(prod_precio, lote_mix.strip(), kg_tot, costo_kg)
++            st.dataframe(df[["Subproducto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado",
++                             "Margen Real", "Redondeo", "Precio KG"]], hide_index=True, use_container_width=True)
++            if (df["Subproducto"] == "No encontrado").any():
++                st.warning("Ese producto no está en la hoja productos con ese nombre exacto.")
++        except Exception as e:
++            st.error(f"No pude calcular el precio: {e}")
++            return
 +
 +    ya = _historial_mix()
 +    existe = ((ya["Lote"] == lote_mix.strip()) & (ya["Estado"].isin(["armado", "enviado"]))).any()
@@ -1929,12 +1951,13 @@ index 2046926..fa20b43 100644
 +        st.warning(f"Ya existe un mix registrado con el lote {lote_mix.strip()}. Cambia el nombre del lote.")
 +    if st.button("✅ Registrar mix y descontar stock / abiertos", type="primary", disabled=bool(existe), key="mix_registrar"):
 +        desc = {"parciales": {}, "stock": {}}
-+        for l in lineas:
++        for l in consumo:
 +            k = "parciales" if l["origen"] == "Abierto" else "stock"
 +            desc[k][l["madre"]] = round(desc[k].get(l["madre"], 0.0) + l["kg"], 4)
 +        reg = {"ID": datetime.now(TZ).strftime("%Y%m%d%H%M%S"), "Fecha": fecha.isoformat(), "Hora": datetime.now(TZ).strftime("%H:%M"),
 +               "Mix": mix, "Producto_precio": prod_precio, "Lote": lote_mix.strip(), "Kg": round(kg_tot, 3), "Costo_kg": round(costo_kg, 2),
-+               "Detalle": json.dumps(lineas, ensure_ascii=False), "Descuentos": json.dumps(desc), "Estado": "armado", "Enviado": ""}
++               "Detalle": json.dumps({"consumo": consumo, "lotes": lotes_uso}, ensure_ascii=False),
++               "Descuentos": json.dumps(desc), "Estado": "armado", "Enviado": ""}
 +        try:
 +            guardar(S_MIX, pd.concat([ya, pd.DataFrame([reg])], ignore_index=True)[COLS_MIX], COLS_MIX)
 +        except Exception as e:
@@ -1942,7 +1965,7 @@ index 2046926..fa20b43 100644
 +            return
 +        try:
 +            _aplicar_descuentos(desc, -1)
-+            st.session_state["mix_msg"] = f"✅ Mix {lote_mix.strip()} registrado y descontado. Ya puedes enviarlo a Lista de Precios abajo."
++            st.session_state["mix_msg"] = f"✅ Mix {lote_mix.strip()} registrado y descontado del stock y de los abiertos. Ya puedes enviarlo a Lista de Precios abajo."
 +        except Exception as e:
 +            st.session_state["mix_msg"] = (f"❌ El mix {lote_mix.strip()} quedó registrado pero falló el descuento de stock/abiertos ({e}). "
 +                                          "Usa «Anular y devolver» y vuelve a registrarlo.")
@@ -2254,6 +2277,3 @@ index 0000000..de6392d
 +    det = pd.concat([det[det["lote"].astype(str).str.strip() != lote], nuevo_d[DET_ALL]], ignore_index=True)
 +    det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
 +    return hist, det, lote, len(d), existia
--- 
-2.43.0
-
