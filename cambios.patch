@@ -1,25 +1,118 @@
-From 6fba0de08877357c4d9d203c9e727a395f59b04e Mon Sep 17 00:00:00 2001
+From e57bfa12601d0cda6f335c5a5676115b09d89d69 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 11 Dec 2026 12:56:39 -0300
-Subject: [PATCH] =?UTF-8?q?Configuraci=C3=B3n:=20Procesados=20y=20Formatos?=
- =?UTF-8?q?;=20Compras=20sin=20Importar/Procesados/Formatos?=
+Date: Fri, 11 Dec 2026 18:53:14 -0300
+Subject: [PATCH] =?UTF-8?q?Producci=C3=B3n:=20pesta=C3=B1a=20Mix;=20precio?=
+ =?UTF-8?q?s=5Fcore=20compartido;=20m=C3=B3dulo=20Configuraci=C3=B3n?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 ---
- Calculadora_Precios_app.py | 378 ++------------------
+ Calculadora_Precios_app.py | 605 ++-----------------------------
  Compras_app.py             | 133 +------
  Configuracion_app.py       | 711 +++++++++++++++++++++++++++++++++++++
  La_Trilla_app.py           |  10 +-
- 4 files changed, 762 insertions(+), 470 deletions(-)
+ Produccion_app.py          | 316 ++++++++++++++++-
+ precios_core.py            | 292 +++++++++++++++
+ 6 files changed, 1367 insertions(+), 700 deletions(-)
  create mode 100644 Configuracion_app.py
+ create mode 100644 precios_core.py
 
 diff --git a/Calculadora_Precios_app.py b/Calculadora_Precios_app.py
-index 524a2ec..7c4f6f0 100644
+index 524a2ec..9a7517e 100644
 --- a/Calculadora_Precios_app.py
 +++ b/Calculadora_Precios_app.py
-@@ -337,7 +337,7 @@ def enviar_a_lista_precios(df_precios, fecha_llegada):
+@@ -1,4 +1,6 @@
+ import streamlit as st
++from precios_core import (calcular_precios_venta, calcular_redondeo, calcular_utilidad, safe_float,
++                          get_additional_costs, armar_historial, HIST_COLS, DET_COLS_LP, DET_ALL)
+ import pandas as pd
+ from io import BytesIO
+ import re
+@@ -247,41 +249,7 @@ def load_reception():
+         return df, metadata
+     return None, None
+ 
+-def calcular_redondeo(precio_bruto, costo_total, comision_pct, margen_objetivo=40.0):
+-    """
+-    Redondea el precio al múltiplo de 50 más cercano siguiendo la política:
+-    - Si termina en 0-25 → bajar al múltiplo de 50 inferior
+-    - Si al bajar el margen cae bajo el objetivo → subir en su lugar
+-    - Si termina en 26-49 → subir al múltiplo de 50 superior
+-    """
+-    if precio_bruto <= 0:
+-        return 0
+-
+-    resto = precio_bruto % 50
+-
+-    if resto <= 25:
+-        candidato = precio_bruto - resto
+-    else:
+-        candidato = precio_bruto + (50 - resto)
+-
+-    # Si bajamos, verificar que no caiga el margen bajo el objetivo
+-    if resto <= 25 and candidato < precio_bruto:
+-        precio_neto_cand = candidato / 1.19
+-        if precio_neto_cand > 0:
+-            costos_venta_cand = precio_neto_cand * comision_pct / 100
+-            utilidad_cand = precio_neto_cand - costo_total - costos_venta_cand
+-            margen_cand = (utilidad_cand / precio_neto_cand * 100)
+-            
+-            if margen_cand < margen_objetivo:
+-                candidato = precio_bruto + (50 - resto)
+-
+-    return int(candidato)
+-
+ # ==================== ENVÍO DIRECTO A LISTA DE PRECIOS ====================
+-HIST_COLS = ["lote", "fecha_llegada", "fecha_recepcion", "productos_json"]
+-DET_COLS_LP = ["Producto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado", "Margen Real",
+-               "Utilidad Neta", "IVA", "Costos de Venta", "Precio Venta Neto", "Bruto sin redondeo"]
+-DET_ALL = ["lote", "fecha_llegada", "fecha_recepcion", "N°", "Productos", "Precio Venta Bruto", "Precio KG"] + DET_COLS_LP
+ 
+ def _leer_texto(sheet_name, cols):
+     """Lee una hoja como texto. Si no existe, devuelve una tabla vacía (sin crearla)."""
+@@ -298,46 +266,20 @@ def _leer_texto(sheet_name, cols):
+ 
+ def enviar_a_lista_precios(df_precios, fecha_llegada):
+     """Registra el lote en 'historial_precios' (lo que ve Lista de Precios) y su detalle completo en 'historial_detalle'."""
+-    import json
+-    d = df_precios.rename(columns={"Precio Venta Bruto": "Bruto sin redondeo"}).rename(
+-        columns={"Subproducto": "Productos", "Redondeo": "Precio Venta Bruto"})
+-    ok = (d["Precio Venta Bruto"].astype(str).str.strip() != "") & (d["Precio KG"].astype(str).str.strip() != "")
+-    d = d[ok].reset_index(drop=True)
+-    if d.empty:
+-        raise ValueError("no hay productos con precio de venta calculado (revisa que tengan margen configurado).")
+-    d["N°"] = pd.to_numeric(d["N°"], errors="coerce").fillna(0).astype(int)
+-    lote = str(d["Lote"].iloc[0]).strip()
+-    fl = fecha_llegada.strftime("%Y-%m-%d")
+-    fr = datetime.now().strftime("%Y-%m-%d")
+-
+     # Primero se lee todo (si algo falla aquí, no se ha modificado nada)
+     hist = _leer_texto("historial_precios", HIST_COLS)[HIST_COLS]
+     det = _leer_texto("historial_detalle", DET_ALL)[DET_ALL]
+-    existia = bool((hist["lote"].astype(str).str.strip() == lote).any())
+-
+-    prods = [{"N°": int(r["N°"]), "Productos": str(r["Productos"]), "Precio Venta Bruto": str(r["Precio Venta Bruto"]),
+-              "Precio KG": str(r["Precio KG"])} for _, r in d.iterrows()]
+-    nuevo_h = pd.DataFrame([{"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr,
+-                             "productos_json": json.dumps(prods, ensure_ascii=False)}])
+-    hist = pd.concat([hist[hist["lote"].astype(str).str.strip() != lote], nuevo_h], ignore_index=True)
++    hist, det, lote, n_prod, existia = armar_historial(df_precios, fecha_llegada, datetime.now(), hist, det)
+     save_df(hist, "historial_precios")
+-
+-    nuevo_d = pd.DataFrame({"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr}, index=d.index)
+-    for c in ["N°", "Productos", "Precio Venta Bruto", "Precio KG"]:
+-        nuevo_d[c] = d[c].values
+-    for c in DET_COLS_LP:
+-        nuevo_d[c] = d[c].astype(str).values if c in d.columns else ""
+-    det = pd.concat([det[det["lote"].astype(str).str.strip() != lote], nuevo_d[DET_ALL]], ignore_index=True)
+-    det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
+     try:
+         save_df(det, "historial_detalle")
+     except Exception as e:
+         raise RuntimeError(f"el lote se registró en el historial, pero no se pudo guardar el detalle de costos: {e}")
+-    return (f"✅ Lote {lote} {'actualizado' if existia else 'enviado'} a Lista de Precios: {len(d)} producto(s) con todo el detalle · "
++    return (f"✅ Lote {lote} {'actualizado' if existia else 'enviado'} a Lista de Precios: {n_prod} producto(s) con todo el detalle · "
              f"llegada {fecha_llegada:%d/%m/%Y}. La fecha se puede corregir en Lista de Precios → Administración.")
  
  
@@ -28,7 +121,7 @@ index 524a2ec..7c4f6f0 100644
  
  with tab1:
      st.subheader("Datos de Recepción")
-@@ -459,358 +459,42 @@ with tab1:
+@@ -459,526 +401,37 @@ with tab1:
                   use_container_width=True, hide_index=True,
                   column_config={col: st.column_config.TextColumn(width="auto") for col in df_show.columns})
  
@@ -384,6 +477,72 @@ index 524a2ec..7c4f6f0 100644
 -    modmoi_df = st.session_state.get("modmoi_df", pd.DataFrame())
 -    margenes_df = st.session_state.get("margenes_df", pd.DataFrame())
 -    gastos_venta_df = st.session_state.get("gastos_venta_df", pd.DataFrame())
+-
+-    def safe_float(val):
+-        if pd.isna(val) or str(val).strip() in ["", "nan", "None", "No Encontrado"]:
+-            return 0.0
+-        try:
+-            return float(val)
+-        except:
+-            return 0.0
+-
+-    def get_additional_costs(codigos_str, df_costos, col_costo):
+-        if not codigos_str or pd.isna(codigos_str) or str(codigos_str).strip() == "":
+-            return 0.0
+-        codigos = [c.strip() for c in str(codigos_str).split() if c.strip()]
+-        total = 0.0
+-        for codigo in codigos:
+-            match = df_costos[df_costos["Código"].astype(str).str.strip() == codigo]
+-            if len(match) > 0:
+-                total += safe_float(match.iloc[0][col_costo])
+-        return total
+-
+-    def calcular_precios_venta(reception_df, bdb_df, backend_df, insumos_df, modmoi_df, margenes_df, gastos_venta_df):
+-        resultados = []
+-        for _, row in reception_df.iterrows():
+-            producto = str(row["Producto"]).strip()
+-            costo_unitario = safe_float(row["Costo Neto Unitario"])
+-            cantidad = safe_float(row["Cantidad"])
+-            lote = str(row.get("Serie/Lote", "")).strip()
+-
+-            match_bdb = bdb_df[bdb_df["PRODUCTO"].astype(str).str.strip() == producto]
+-            if len(match_bdb) == 0:
+-                match_bdb = bdb_df[bdb_df["PRODUCTO"].astype(str).str.contains(producto, case=False, na=False)]
+-            if len(match_bdb) == 0:
+-                resultados.append({
+-                    "N°": int(row["N°"]),
+-                    "Lote": lote,
+-                    "Producto": producto,
+-                    "Subproducto": "No encontrado",
+-                    "Costo Factor": 0,
+-                    "Insumos + MOD y MOI": 0,
+-                    "Costo Neto Total": round(costo_unitario * cantidad, 2),
+-                    "Margen Configurado": 0.0,
+-                    "Margen Real": 0.0,
+-                    "Utilidad Neta": "",
+-                    "IVA": 0,
+-                    "Costos de Venta": 0,
+-                    "Precio Venta Neto": 0,
+-                    "Precio Venta Bruto": "",
+-                    "Redondeo": "",
+-                    "Precio KG": ""
+-                })
+-                continue
+-
+-            main_factor = safe_float(match_bdb.iloc[0].get("SUB1_Factor", 1.0))
+-            if main_factor <= 0:
+-                main_factor = 1.0
+-
+-            sub_cols = [col for col in match_bdb.columns if col.startswith("SUB") and not col.endswith("_Factor")]
+-
+-            for sub_col in sub_cols:
+-                sub_name = str(match_bdb.iloc[0][sub_col]).strip()
+-                if not sub_name or sub_name == "":
+-                    continue
+-                factor_col = sub_col + "_Factor"
+-                sub_factor = safe_float(match_bdb.iloc[0].get(factor_col, 1.0))
+-                if sub_factor <= 0:
+-                    sub_factor = 1.0
 +    # Las tablas de configuración se editan en el módulo ⚙️ Configuración; aquí solo se leen
 +    # (si aún no están en memoria en esta sesión, se cargan de Google Sheets).
 +    _CFG_TABLAS = {
@@ -408,15 +567,111 @@ index 524a2ec..7c4f6f0 100644
 +    modmoi_df = st.session_state["modmoi_df"]
 +    margenes_df = st.session_state["margenes_df"]
 +    gastos_venta_df = st.session_state["gastos_venta_df"]
-+
-+    def calcular_utilidad(cod, margenes_df):
-+        if pd.isna(cod) or str(cod).strip() == "":
-+            return 0.0
-+        match = margenes_df[margenes_df["Código"].astype(str).str.strip() == str(cod).strip()]
-+        return float(match.iloc[0]["Margen (%)"]) if len(match) > 0 else 0.0
  
-     def safe_float(val):
-         if pd.isna(val) or str(val).strip() in ["", "nan", "None", "No Encontrado"]:
+-                costo_por_kg = costo_unitario / main_factor
+-                costo_sub_neto = costo_por_kg * sub_factor
+-
+-                backend_match = backend_df[backend_df["Producto"].astype(str).str.strip() == sub_name]
+-                if len(backend_match) == 0:
+-                    backend_match = backend_df[backend_df["Producto"].astype(str).str.contains(sub_name, case=False, na=False)]
+-
+-                if len(backend_match) > 0:
+-                    cod = backend_match.iloc[0]["COD"]
+-                    utilidad = safe_float(calcular_utilidad(cod, margenes_df))
+-                    insumos_cod = backend_match.iloc[0].get("Insumos", "")
+-                    modmoi_cod = backend_match.iloc[0].get("MOD y MOI", "")
+-                    gastos_venta_cod = backend_match.iloc[0].get("Gastos Venta Variable", "")
+-                else:
+-                    utilidad = 0.0
+-                    insumos_cod = ""
+-                    modmoi_cod = ""
+-                    gastos_venta_cod = ""
+-
+-                costo_insumos = get_additional_costs(insumos_cod, insumos_df, "Costo Neto Unitario")
+-                costo_modmoi = get_additional_costs(modmoi_cod, modmoi_df, "Costo Neto")
+-                gastos_venta_pct = get_additional_costs(gastos_venta_cod, gastos_venta_df, "Costo %")
+-                gastos_venta_pct = max(0.0, min(gastos_venta_pct, 95.0))
+-
+-                costo_total = costo_sub_neto + costo_insumos + costo_modmoi
+-
+-                if utilidad > 0:
+-                    if gastos_venta_pct > 0:
+-                        comision_efectiva = gastos_venta_pct * 1.19 / 100
+-                        denominador = 1 - (utilidad / 100) - comision_efectiva
+-                        precio_neto_final = costo_total / denominador
+-                    else:
+-                        precio_neto_final = costo_total / (1 - (utilidad / 100))
+-
+-                    precio_bruto_temp = precio_neto_final * 1.19
+-                    precio_bruto = math.ceil(precio_bruto_temp)
+-                else:
+-                    if gastos_venta_pct > 0:
+-                        precio_neto_final = costo_total / (1 - gastos_venta_pct / 100)
+-                    else:
+-                        precio_neto_final = costo_total
+-                    precio_bruto_temp = precio_neto_final * 1.19
+-                    precio_bruto = math.ceil(precio_bruto_temp)
+-
+-                # === NUEVA LÓGICA DE REDONDEO ===
+-                redondeo = calcular_redondeo(precio_bruto, costo_total, gastos_venta_pct, margen_objetivo=utilidad)
+-
+-                # === CORRECCIÓN: Costos de Venta ahora sobre el Redondeo (precio con IVA) ===
+-                costos_venta_red = round(redondeo * gastos_venta_pct / 100, 2) if gastos_venta_pct > 0 else 0.0
+-
+-                precio_neto_red = redondeo / 1.19
+-                utilidad_neta_red = round(precio_neto_red - costo_total - costos_venta_red, 2)
+-                margen_real_red = round((utilidad_neta_red / precio_neto_red * 100), 2) if precio_neto_red > 0 else 0.0
+-                iva_red = round(redondeo * 0.19, 2)
+-
+-                # Precio KG ahora se calcula sobre el precio redondeado
+-                precio_kg_red = round(redondeo / sub_factor, 2) if sub_factor > 0 and redondeo > 0 else 0
+-
+-                resultados.append({
+-                    "N°": int(row["N°"]),
+-                    "Lote": lote,
+-                    "Producto": producto,
+-                    "Subproducto": sub_name,
+-                    "Costo Factor": round(costo_sub_neto, 2),
+-                    "Insumos + MOD y MOI": round(costo_insumos + costo_modmoi, 2),
+-                    "Costo Neto Total": round(costo_total, 2),
+-                    "Margen Configurado": round(utilidad, 2),
+-                    "Margen Real": margen_real_red,
+-                    "Utilidad Neta": utilidad_neta_red,
+-                    "IVA": iva_red,
+-                    "Costos de Venta": costos_venta_red,
+-                    "Precio Venta Neto": round(precio_neto_final, 2),
+-                    "Precio Venta Bruto": precio_bruto if utilidad > 0 else "",
+-                    "Redondeo": redondeo if utilidad > 0 else "",
+-                    "Precio KG": precio_kg_red if utilidad > 0 else ""
+-                })
+-
+-        df_final = pd.DataFrame(resultados)
+-        
+-        def format_currency(x):
+-            if pd.isna(x) or x == "" or x == 0:
+-                return ""
+-            try:
+-                return f"${float(x):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+-            except:
+-                return str(x)
+-        
+-        for col in ["Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Precio Venta Neto", "Costos de Venta", "IVA", "Utilidad Neta"]:
+-            if col in df_final.columns:
+-                df_final[col] = df_final[col].apply(format_currency)
+-        
+-        for col in ["Precio Venta Bruto", "Redondeo", "Precio KG"]:
+-            if col in df_final.columns:
+-                df_final[col] = df_final[col].apply(lambda x: f"${int(round(float(x))):,}".replace(",", ".") if pd.notna(x) and x != "" and x != 0 else "")
+-        
+-        # Formatear columnas de porcentaje con exactamente 2 decimales + %
+-        for col in ["Margen Configurado", "Margen Real"]:
+-            if col in df_final.columns:
+-                df_final[col] = df_final[col].apply(lambda x: f"{float(x):.2f}%" if pd.notna(x) and x != "" else "")
+-        
+-        return df_final
+ 
+     if st.button("🔄 Calcular Precios de Venta", type="primary"):
+         with st.spinner("Aplicando lógica completa + redondeo a múltiplos de 50..."):
 diff --git a/Compras_app.py b/Compras_app.py
 index 15c9f8f..1d619f4 100644
 --- a/Compras_app.py
@@ -1359,6 +1614,646 @@ index 5acd5ae..f960c62 100644
 +    _requiere_admin("Configuración")
 +    with open("Configuracion_app.py", "r", encoding="utf-8") as f:
 +        exec(f.read())
+diff --git a/Produccion_app.py b/Produccion_app.py
+index 2046926..fa20b43 100644
+--- a/Produccion_app.py
++++ b/Produccion_app.py
+@@ -6,12 +6,16 @@ from zoneinfo import ZoneInfo
+ import pandas as pd
+ import streamlit as st
+ import produccion_core as pc
++import compras_core as cc
++import precios_core as pcore
+ 
+ spreadsheet = st.session_state.google_spreadsheet
+ ES_ADMIN = bool(st.session_state.get("admin_mode", False))
+ TZ = ZoneInfo("America/Santiago")
+ HOY = datetime.now(TZ).date()
+ S_PLAN, S_PARC, S_CFG, S_STK, S_SINMP = "produccion_plan", "produccion_parciales", "produccion_config", "produccion_stock_mp", "produccion_sin_mp"
++S_MIX = "produccion_mix"
++COLS_MIX = ["ID", "Fecha", "Hora", "Mix", "Producto_precio", "Lote", "Kg", "Costo_kg", "Detalle", "Descuentos", "Estado", "Enviado"]
+ 
+ 
+ # ===================== Google Sheets =====================
+@@ -458,9 +462,319 @@ def vista_config():
+         st.success("Configuración guardada.")
+ 
+ 
++# ===================== 🥣 Mix (armar un mix con lotes, descontar stock/abiertos y enviar a Lista de Precios) =====================
++def _norm_base(nombre):
++    return cc.norm(cc.split_producto(nombre)[0])
++
++
++def _plata_a_num(x):
++    """'$20.000,00' -> 20000.0 (también acepta números y '2000,5')."""
++    if isinstance(x, (int, float)):
++        return float(x)
++    s = str(x).replace("$", "").replace(" ", "").strip()
++    if s == "":
++        return 0.0
++    if "," in s:
++        s = s.replace(".", "").replace(",", ".")
++    try:
++        return float(s)
++    except ValueError:
++        return 0.0
++
++
++@st.cache_data(ttl=120, show_spinner=False)
++def _cfg_precios():
++    """Las 6 tablas de ⚙️ Configuración que usa el cálculo de precios (las mismas que la Calculadora)."""
++    return {k: pcore.tabla_config(_leer_valores(h), cols) for k, (h, cols) in pcore.CFG_HOJAS.items()}
++
++
++def _factores_sub():
++    """nombre de cualquier subproducto (incluye Granel) -> kg por unidad, desde la hoja productos."""
++    prd = cargar_productos()
++    out = {}
++    for _, r in prd.iterrows():
++        for i in range(1, 7):
++            n, f = r.get(f"SUB{i}"), r.get(f"SUB{i}_Factor")
++            if pd.notna(n) and str(n).strip():
++                out.setdefault(str(n).strip(), pc._num(f, 1.0) or 1.0)
++    return out
++
++
++def _lotes_de(base_norm, detalle, fsub):
++    """Lotes recibidos que traen ese ingrediente, con su costo neto por kg. [(etiqueta, lote, costo_kg)]"""
++    out, vistos = [], set()
++    for _, r in detalle.sort_values("fecha_llegada", ascending=False, kind="stable").iterrows():
++        if _norm_base(r["Productos"]) != base_norm:
++            continue
++        lote = str(r["lote"]).strip()
++        if not lote or lote in vistos:
++            continue
++        f = fsub.get(str(r["Productos"]).strip(), 1.0) or 1.0
++        ckg = _plata_a_num(r["Costo Factor"]) / f
++        if ckg <= 0:
++            continue
++        vistos.add(lote)
++        out.append((f"{lote} · llegó {r['fecha_llegada']} · ${ckg:,.0f}/kg".replace(",", "."), lote, ckg))
++    return out
++
++
++def _disponibles(madres, parc, stock, madre_kg):
++    """{(origen, madre): kg disponibles}"""
++    d = {}
++    for m in madres:
++        d[("Abierto", m)] = parc.get(m, 0.0)
++        d[("Stock", m)] = stock.get(m, 0.0) * (madre_kg.get(m) or 1.0)
++    return d
++
++
++def _historial_mix(fresco=True):
++    return leer(S_MIX, COLS_MIX, fresco)
++
++
++def _respaldo_y_guardar(nombre, df, cols):
++    ant = leer(nombre)
++    if len(ant) > 0:
++        guardar(f"_backup_{nombre}", ant)
++    guardar(nombre, df, cols)
++
++
++def _aplicar_descuentos(desc, signo=-1):
++    """signo -1 descuenta, +1 devuelve. desc = {'parciales': {madre: kg}, 'stock': {madre: kg}}"""
++    _, madre_kg = mapa()
++    parc = parciales_dict()
++    for m, kg in desc.get("parciales", {}).items():
++        set_parcial(m, max(0.0, parc.get(m, 0.0) + signo * kg))
++    if desc.get("stock"):
++        stk = leer(S_STK, ["Producto", "Disponible", "Fecha"])
++        for m, kg in desc["stock"].items():
++            f = madre_kg.get(m) or 1.0
++            hit = stk["Producto"] == m
++            if hit.any():
++                i = stk[hit].index[0]
++                stk.loc[i, "Disponible"] = round(max(0.0, pc._num(stk.loc[i, "Disponible"]) + signo * kg / f), 4)
++        guardar(S_STK, stk, ["Producto", "Disponible", "Fecha"])
++
++
++def _precio_mix(fila_prd_nombre, lote, kg, costo_kg):
++    """Mismo cálculo que la Calculadora de Precios (precios_core). Devuelve la tabla de precios por subproducto."""
++    cfg = _cfg_precios()
++    bdb = cfg["bdb_full_df"]
++    hit = bdb[bdb["PRODUCTO"].astype(str).str.strip() == fila_prd_nombre]
++    mf = pcore.safe_float(hit.iloc[0].get("SUB1_Factor", 1.0)) if len(hit) else 1.0
++    mf = mf if mf > 0 else 1.0
++    rec = pd.DataFrame([{"N°": 1, "Producto": fila_prd_nombre, "Serie/Lote": lote,
++                         "Costo Neto Unitario": costo_kg * mf, "Cantidad": kg / mf}])
++    return pcore.calcular_precios_venta(rec, bdb, cfg["backend_df"], cfg["insumos_df"], cfg["modmoi_df"],
++                                        cfg["margenes_df"], cfg["gastos_venta_df"])
++
++
++def _enviar_mix(r):
++    """Calcula el precio y registra el lote en historial_precios / historial_detalle (lo que lee Lista de Precios)."""
++    df = _precio_mix(r["Producto_precio"], r["Lote"], pc._num(r["Kg"]), pc._num(r["Costo_kg"]))
++    hist = leer("historial_precios", pcore.HIST_COLS)
++    det = leer("historial_detalle", pcore.DET_ALL)
++    f = datetime.strptime(r["Fecha"], "%Y-%m-%d").date()
++    hist, det, lote, n, existia = pcore.armar_historial(df, f, HOY, hist, det)
++    _respaldo_y_guardar("historial_precios", hist, pcore.HIST_COLS)
++    _respaldo_y_guardar("historial_detalle", det, pcore.DET_ALL)
++    return lote, n
++
++
++def _set_estado_mix(id_, **campos):
++    h = _historial_mix()
++    i = h[h["ID"] == id_].index
++    if len(i) == 0:
++        raise RuntimeError("no encontré el mix en el historial")
++    for k, v in campos.items():
++        h.loc[i[0], k] = v
++    guardar(S_MIX, h, COLS_MIX)
++
++
++def vista_mix():
++    st.markdown("##### 🥣 Armar un mix")
++    st.caption("Elige el mix y los kg, asigna de qué lote y de dónde sale cada ingrediente (abiertos o stock). "
++               "Al registrar se descuenta del stock y de los abiertos, y queda listo para enviar a Lista de Precios con el precio calculado igual que en la Calculadora.")
++    msg = st.session_state.pop("mix_msg", None)
++    if msg:
++        (st.success if msg.startswith("✅") else st.error)(msg)
++
++    rec = leer(cc.SH_RECETAS, cc.COLS_RECETAS, fresco=False)
++    rec["Porcentaje"] = pd.to_numeric(rec["Porcentaje"].astype(str).str.replace(",", "."), errors="coerce").fillna(0.0)
++    rec = rec[rec["Porcentaje"] > 0]
++    if rec.empty:
++        st.info("Aún no hay recetas. Defínelas en el módulo ⚙️ Configuración → Procesados.")
++    else:
++        mixes = sorted(rec["Producto"].unique())
++        c1, c2, c3 = st.columns([3, 1.5, 2])
++        mix = c1.selectbox("Mix", mixes, index=None, placeholder="Elige el mix a preparar…", key="mix_sel")
++        kg_tot = c2.number_input("Kg a producir", min_value=0.0, value=0.0, step=1.0, key="mix_kg")
++        fecha = c3.date_input("Fecha", value=HOY, format="DD/MM/YYYY", key="mix_fecha")
++        if mix and kg_tot > 0:
++            _armar_mix(mix, kg_tot, fecha, rec[rec["Producto"] == mix])
++
++    st.markdown("##### 📜 Mix registrados")
++    h = _historial_mix(fresco=False)
++    h = h[h["Estado"].isin(["armado", "enviado", "anulado"])].tail(15).iloc[::-1]
++    if h.empty:
++        st.caption("Aún no hay mix registrados.")
++    for _, r in h.iterrows():
++        icono = {"armado": "🟡", "enviado": "✅", "anulado": "⚪"}[r["Estado"]]
++        with st.container(border=True):
++            a, b, c = st.columns([5, 2.2, 2.2], vertical_alignment="center")
++            a.markdown(f"{icono} **{r['Mix']}** · lote **{r['Lote']}** · {pc.fmt(pc._num(r['Kg']))} kg · "
++                       f"${pc._num(r['Costo_kg']):,.0f}/kg".replace(",", ".") + f"  \n<span style='font-size:0.8rem;opacity:.7'>"
++                       f"{r['Fecha']} {r['Hora']} · {r['Estado']}{(' ' + r['Enviado']) if r['Enviado'] else ''}</span>", unsafe_allow_html=True)
++            if r["Estado"] == "armado":
++                if b.button("📤 Enviar a Lista de Precios", key=f"mix_env_{r['ID']}", use_container_width=True, type="primary"):
++                    try:
++                        lote, n = _enviar_mix(r)
++                        _set_estado_mix(r["ID"], Estado="enviado", Enviado=datetime.now(TZ).strftime("%Y-%m-%d %H:%M"))
++                        st.session_state["mix_msg"] = f"✅ Lote {lote} enviado a Lista de Precios ({n} producto(s) con precio)."
++                    except Exception as e:
++                        st.session_state["mix_msg"] = f"❌ No se pudo enviar: {e}"
++                    st.rerun()
++                if c.button("↩ Anular y devolver", key=f"mix_un_{r['ID']}", use_container_width=True,
++                            help="Devuelve los kg al stock y a los abiertos."):
++                    try:
++                        _aplicar_descuentos(json.loads(r["Descuentos"] or "{}"), +1)
++                        _set_estado_mix(r["ID"], Estado="anulado")
++                        st.session_state["mix_msg"] = f"✅ Mix {r['Lote']} anulado: se devolvieron los kg al stock y a los abiertos."
++                    except Exception as e:
++                        st.session_state["mix_msg"] = f"❌ No se pudo anular: {e}"
++                    st.rerun()
++
++
++def _armar_mix(mix, kg_tot, fecha, rec_mix):
++    env2madre, madre_kg = mapa()
++    parc = parciales_dict(fresco=False)
++    stock = stock_mp_dict()
++    fsub = _factores_sub()
++    detalle = leer("historial_detalle", ["lote", "fecha_llegada", "Productos", "Costo Factor"], fresco=False)
++    todas = sorted(set(madre_kg) | set(stock) | set(parc))
++    filas_ok, errores, lineas = True, [], []
++
++    st.markdown(f"**Receta de {mix}** — {pc.fmt(kg_tot)} kg")
++    for _, ri in rec_mix.iterrows():
++        ing, pct = ri["Ingrediente"], float(ri["Porcentaje"])
++        req = round(kg_tot * pct / 100, 3)
++        bn = cc.norm(ing)
++        madres = [m for m in todas if _norm_base(m) == bn]
++        lotes = _lotes_de(bn, detalle, fsub)
++        disp = _disponibles(madres, parc, stock, madre_kg)
++        lote_lbl = {e: (l, c) for e, l, c in lotes}
++        with st.container(border=True):
++            st.markdown(f"**{ing}** · necesitas **{pc.fmt(req)} kg** ({pct:g} %)")
++            if not madres:
++                st.error(f"No encontré en productos/stock ningún producto cuyo nombre base sea «{ing}».")
++                filas_ok = False
++                continue
++            st.caption("Disponible: " + " · ".join(f"{m} → abierto {pc.fmt(disp[('Abierto', m)])} kg, stock {pc.fmt(disp[('Stock', m)])} kg" for m in madres))
++            # fila inicial: primero abiertos, luego stock
++            ini, falta = [], req
++            for origen in ("Abierto", "Stock"):
++                for m in madres:
++                    q = min(falta, disp[(origen, m)])
++                    if q > 1e-6:
++                        ini.append({"Origen": origen, "Producto": m, "Lote": lotes[0][0] if lotes else "", "Kg": round(q, 3)})
++                        falta -= q
++            if not ini:
++                ini = [{"Origen": "Stock", "Producto": madres[0], "Lote": lotes[0][0] if lotes else "", "Kg": 0.0}]
++            ed = st.data_editor(
++                pd.DataFrame(ini), num_rows="dynamic", hide_index=True, use_container_width=True,
++                key=f"mix_ed_{mix}_{ing}_{kg_tot}",
++                column_config={
++                    "Origen": st.column_config.SelectboxColumn("Origen", options=["Abierto", "Stock"], required=True),
++                    "Producto": st.column_config.SelectboxColumn("Producto", options=madres, required=True),
++                    "Lote": st.column_config.SelectboxColumn("Lote (costo)", options=[e for e, _, _ in lotes], required=True),
++                    "Kg": st.column_config.NumberColumn("Kg", min_value=0.0, step=0.5, format="%.2f", required=True)})
++            ed = ed.dropna(subset=["Origen", "Producto", "Lote"])
++            ed["Kg"] = pd.to_numeric(ed["Kg"], errors="coerce").fillna(0.0)
++            ed = ed[ed["Kg"] > 0]
++            suma = round(float(ed["Kg"].sum()), 3)
++            if not lotes:
++                st.error("No encontré lotes con costo para este ingrediente en el historial. Revisa que esté recepcionado en la Calculadora.")
++                filas_ok = False
++            elif abs(suma - req) > 0.01:
++                st.warning(f"Asignaste {pc.fmt(suma)} kg de {pc.fmt(req)} kg ({'faltan' if suma < req else 'sobran'} {pc.fmt(abs(req - suma))} kg).")
++                filas_ok = False
++            else:
++                st.success(f"✅ {pc.fmt(suma)} kg asignados")
++            for r in ed.itertuples():
++                lote, ckg = lote_lbl.get(r.Lote, ("", 0.0))
++                lineas.append({"ingrediente": ing, "origen": r.Origen, "madre": r.Producto, "lote": lote, "kg": float(r.Kg), "costo_kg": float(ckg)})
++
++    # disponibilidad global (un mismo producto puede repetirse entre ingredientes o filas)
++    usado = {}
++    for l in lineas:
++        usado[(l["origen"], l["madre"])] = usado.get((l["origen"], l["madre"]), 0.0) + l["kg"]
++    disp_all = _disponibles(sorted({m for (_, m) in usado}), parc, stock, madre_kg)
++    for k, u in usado.items():
++        if u > disp_all.get(k, 0.0) + 0.01:
++            errores.append(f"{k[1]} ({k[0].lower()}): usas {pc.fmt(u)} kg y hay {pc.fmt(disp_all.get(k, 0.0))} kg.")
++    for l in lineas:
++        if l["costo_kg"] <= 0:
++            errores.append(f"{l['ingrediente']}: falta el lote con costo.")
++            break
++    if errores:
++        filas_ok = False
++        st.error("\n\n".join(errores))
++    if not filas_ok or not lineas:
++        st.info("Completa todos los ingredientes para ver el costo y el precio.")
++        return
++
++    kg_ing = sum(l["kg"] for l in lineas)
++    costo_total = sum(l["kg"] * l["costo_kg"] for l in lineas)
++    costo_kg = costo_total / kg_tot
++    st.markdown(f"##### 💰 Costo del mix: **${costo_kg:,.0f}/kg**  ·  ${costo_total:,.0f} en materias primas".replace(",", "."))
++
++    bdb = _cfg_precios()["bdb_full_df"]
++    opciones = [str(x).strip() for x in bdb["PRODUCTO"].dropna()] if "PRODUCTO" in bdb.columns else []
++    sug = [o for o in opciones if _norm_base(o) == cc.norm(mix)] or [o for o in opciones if cc.norm(mix) in cc.norm(o)]
++    c1, c2 = st.columns([3, 2])
++    prod_precio = c1.selectbox("Producto en la hoja «productos» (para calcular el precio)", sug + [o for o in opciones if o not in sug],
++                               key=f"mix_prd_{mix}")
++    lote_mix = c2.text_input("Lote del mix", value=f"MIX-{cc.norm(mix)[:6].upper().replace(' ', '')}-{fecha:%d%m%y}", key=f"mix_lote_{mix}_{fecha}")
++    if not prod_precio or not lote_mix.strip():
++        return
++    try:
++        df = _precio_mix(prod_precio, lote_mix.strip(), kg_tot, costo_kg)
++        st.dataframe(df[["Subproducto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado",
++                         "Margen Real", "Redondeo", "Precio KG"]], hide_index=True, use_container_width=True)
++        if (df["Subproducto"] == "No encontrado").any():
++            st.warning("Ese producto no está en la hoja productos con ese nombre exacto.")
++    except Exception as e:
++        st.error(f"No pude calcular el precio: {e}")
++        return
++
++    ya = _historial_mix()
++    existe = ((ya["Lote"] == lote_mix.strip()) & (ya["Estado"].isin(["armado", "enviado"]))).any()
++    if existe:
++        st.warning(f"Ya existe un mix registrado con el lote {lote_mix.strip()}. Cambia el nombre del lote.")
++    if st.button("✅ Registrar mix y descontar stock / abiertos", type="primary", disabled=bool(existe), key="mix_registrar"):
++        desc = {"parciales": {}, "stock": {}}
++        for l in lineas:
++            k = "parciales" if l["origen"] == "Abierto" else "stock"
++            desc[k][l["madre"]] = round(desc[k].get(l["madre"], 0.0) + l["kg"], 4)
++        reg = {"ID": datetime.now(TZ).strftime("%Y%m%d%H%M%S"), "Fecha": fecha.isoformat(), "Hora": datetime.now(TZ).strftime("%H:%M"),
++               "Mix": mix, "Producto_precio": prod_precio, "Lote": lote_mix.strip(), "Kg": round(kg_tot, 3), "Costo_kg": round(costo_kg, 2),
++               "Detalle": json.dumps(lineas, ensure_ascii=False), "Descuentos": json.dumps(desc), "Estado": "armado", "Enviado": ""}
++        try:
++            guardar(S_MIX, pd.concat([ya, pd.DataFrame([reg])], ignore_index=True)[COLS_MIX], COLS_MIX)
++        except Exception as e:
++            st.error(f"❌ No se pudo registrar el mix (no se descontó nada): {e}")
++            return
++        try:
++            _aplicar_descuentos(desc, -1)
++            st.session_state["mix_msg"] = f"✅ Mix {lote_mix.strip()} registrado y descontado. Ya puedes enviarlo a Lista de Precios abajo."
++        except Exception as e:
++            st.session_state["mix_msg"] = (f"❌ El mix {lote_mix.strip()} quedó registrado pero falló el descuento de stock/abiertos ({e}). "
++                                          "Usa «Anular y devolver» y vuelve a registrarlo.")
++        st.rerun()
++
++
+ # ===================== Pantalla =====================
+ st.title("🏭 Producción / Envasado")
+-VISTAS = {"📋 Plan del día": vista_plan, "📦 Abiertos": vista_parciales}
++VISTAS = {"📋 Plan del día": vista_plan, "📦 Abiertos": vista_parciales, "🥣 Mix": vista_mix}
+ if ES_ADMIN:
+     VISTAS.update({"🔐 Administración": vista_admin, "⚙️ Configuración": vista_config})
+ # Solo se ejecuta la vista elegida (con pestañas se ejecutaban todas en cada clic y se agotaba el límite de Google).
+diff --git a/precios_core.py b/precios_core.py
+new file mode 100644
+index 0000000..de6392d
+--- /dev/null
++++ b/precios_core.py
+@@ -0,0 +1,292 @@
++"""precios_core.py - Lógica pura (sin Streamlit) del cálculo de precios de venta.
++La usan la Calculadora de Precios y el módulo Producción (Mix): así ambos calculan EXACTAMENTE igual.
++Cambiar una regla aquí cambia el precio en los dos lugares."""
++import json
++import math
++import pandas as pd
++
++# Hojas de configuración que alimentan el cálculo (se editan en el módulo ⚙️ Configuración)
++CFG_HOJAS = {
++    "bdb_full_df": ("productos", None),
++    "backend_df": ("backend_precios", ["COD", "Producto", "Insumos", "MOD y MOI", "Gastos Venta Variable"]),
++    "insumos_df": ("insumos", ["Código", "Insumo", "Costo Neto Unitario"]),
++    "modmoi_df": ("modmoi", ["Código", "Tipo", "Costo Neto", "Descripción"]),
++    "margenes_df": ("margenes", ["Código", "Margen (%)", "Nota"]),
++    "gastos_venta_df": ("gastos_venta", ["Código", "Costo %", "Descripción"]),
++}
++
++HIST_COLS = ["lote", "fecha_llegada", "fecha_recepcion", "productos_json"]
++DET_COLS_LP = ["Producto", "Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Margen Configurado", "Margen Real",
++               "Utilidad Neta", "IVA", "Costos de Venta", "Precio Venta Neto", "Bruto sin redondeo"]
++DET_ALL = ["lote", "fecha_llegada", "fecha_recepcion", "N°", "Productos", "Precio Venta Bruto", "Precio KG"] + DET_COLS_LP
++
++
++def normalize_numeric_string(val):
++    if isinstance(val, str):
++        stripped = val.strip()
++        if stripped == "":
++            return ""
++        if ',' in stripped and '.' not in stripped:
++            try:
++                return float(stripped.replace(',', '.'))
++            except ValueError:
++                return val
++        try:
++            f = float(stripped)
++            return int(f) if f == int(f) else f
++        except ValueError:
++            return val
++    return val
++
++
++def calcular_redondeo(precio_bruto, costo_total, comision_pct, margen_objetivo=40.0):
++    """
++    Redondea el precio al múltiplo de 50 más cercano siguiendo la política:
++    - Si termina en 0-25 → bajar al múltiplo de 50 inferior
++    - Si al bajar el margen cae bajo el objetivo → subir en su lugar
++    - Si termina en 26-49 → subir al múltiplo de 50 superior
++    """
++    if precio_bruto <= 0:
++        return 0
++
++    resto = precio_bruto % 50
++
++    if resto <= 25:
++        candidato = precio_bruto - resto
++    else:
++        candidato = precio_bruto + (50 - resto)
++
++    # Si bajamos, verificar que no caiga el margen bajo el objetivo
++    if resto <= 25 and candidato < precio_bruto:
++        precio_neto_cand = candidato / 1.19
++        if precio_neto_cand > 0:
++            costos_venta_cand = precio_neto_cand * comision_pct / 100
++            utilidad_cand = precio_neto_cand - costo_total - costos_venta_cand
++            margen_cand = (utilidad_cand / precio_neto_cand * 100)
++            
++            if margen_cand < margen_objetivo:
++                candidato = precio_bruto + (50 - resto)
++
++    return int(candidato)
++
++
++def calcular_utilidad(cod, margenes_df):
++    if pd.isna(cod) or str(cod).strip() == "":
++        return 0.0
++    match = margenes_df[margenes_df["Código"].astype(str).str.strip() == str(cod).strip()]
++    return float(match.iloc[0]["Margen (%)"]) if len(match) > 0 else 0.0
++
++def safe_float(val):
++    if pd.isna(val) or str(val).strip() in ["", "nan", "None", "No Encontrado"]:
++        return 0.0
++    try:
++        return float(val)
++    except:
++        return 0.0
++
++def get_additional_costs(codigos_str, df_costos, col_costo):
++    if not codigos_str or pd.isna(codigos_str) or str(codigos_str).strip() == "":
++        return 0.0
++    codigos = [c.strip() for c in str(codigos_str).split() if c.strip()]
++    total = 0.0
++    for codigo in codigos:
++        match = df_costos[df_costos["Código"].astype(str).str.strip() == codigo]
++        if len(match) > 0:
++            total += safe_float(match.iloc[0][col_costo])
++    return total
++
++def calcular_precios_venta(reception_df, bdb_df, backend_df, insumos_df, modmoi_df, margenes_df, gastos_venta_df):
++    resultados = []
++    for _, row in reception_df.iterrows():
++        producto = str(row["Producto"]).strip()
++        costo_unitario = safe_float(row["Costo Neto Unitario"])
++        cantidad = safe_float(row["Cantidad"])
++        lote = str(row.get("Serie/Lote", "")).strip()
++
++        match_bdb = bdb_df[bdb_df["PRODUCTO"].astype(str).str.strip() == producto]
++        if len(match_bdb) == 0:
++            match_bdb = bdb_df[bdb_df["PRODUCTO"].astype(str).str.contains(producto, case=False, na=False)]
++        if len(match_bdb) == 0:
++            resultados.append({
++                "N°": int(row["N°"]),
++                "Lote": lote,
++                "Producto": producto,
++                "Subproducto": "No encontrado",
++                "Costo Factor": 0,
++                "Insumos + MOD y MOI": 0,
++                "Costo Neto Total": round(costo_unitario * cantidad, 2),
++                "Margen Configurado": 0.0,
++                "Margen Real": 0.0,
++                "Utilidad Neta": "",
++                "IVA": 0,
++                "Costos de Venta": 0,
++                "Precio Venta Neto": 0,
++                "Precio Venta Bruto": "",
++                "Redondeo": "",
++                "Precio KG": ""
++            })
++            continue
++
++        main_factor = safe_float(match_bdb.iloc[0].get("SUB1_Factor", 1.0))
++        if main_factor <= 0:
++            main_factor = 1.0
++
++        sub_cols = [col for col in match_bdb.columns if col.startswith("SUB") and not col.endswith("_Factor")]
++
++        for sub_col in sub_cols:
++            sub_name = str(match_bdb.iloc[0][sub_col]).strip()
++            if not sub_name or sub_name == "":
++                continue
++            factor_col = sub_col + "_Factor"
++            sub_factor = safe_float(match_bdb.iloc[0].get(factor_col, 1.0))
++            if sub_factor <= 0:
++                sub_factor = 1.0
++
++            costo_por_kg = costo_unitario / main_factor
++            costo_sub_neto = costo_por_kg * sub_factor
++
++            backend_match = backend_df[backend_df["Producto"].astype(str).str.strip() == sub_name]
++            if len(backend_match) == 0:
++                backend_match = backend_df[backend_df["Producto"].astype(str).str.contains(sub_name, case=False, na=False)]
++
++            if len(backend_match) > 0:
++                cod = backend_match.iloc[0]["COD"]
++                utilidad = safe_float(calcular_utilidad(cod, margenes_df))
++                insumos_cod = backend_match.iloc[0].get("Insumos", "")
++                modmoi_cod = backend_match.iloc[0].get("MOD y MOI", "")
++                gastos_venta_cod = backend_match.iloc[0].get("Gastos Venta Variable", "")
++            else:
++                utilidad = 0.0
++                insumos_cod = ""
++                modmoi_cod = ""
++                gastos_venta_cod = ""
++
++            costo_insumos = get_additional_costs(insumos_cod, insumos_df, "Costo Neto Unitario")
++            costo_modmoi = get_additional_costs(modmoi_cod, modmoi_df, "Costo Neto")
++            gastos_venta_pct = get_additional_costs(gastos_venta_cod, gastos_venta_df, "Costo %")
++            gastos_venta_pct = max(0.0, min(gastos_venta_pct, 95.0))
++
++            costo_total = costo_sub_neto + costo_insumos + costo_modmoi
++
++            if utilidad > 0:
++                if gastos_venta_pct > 0:
++                    comision_efectiva = gastos_venta_pct * 1.19 / 100
++                    denominador = 1 - (utilidad / 100) - comision_efectiva
++                    precio_neto_final = costo_total / denominador
++                else:
++                    precio_neto_final = costo_total / (1 - (utilidad / 100))
++
++                precio_bruto_temp = precio_neto_final * 1.19
++                precio_bruto = math.ceil(precio_bruto_temp)
++            else:
++                if gastos_venta_pct > 0:
++                    precio_neto_final = costo_total / (1 - gastos_venta_pct / 100)
++                else:
++                    precio_neto_final = costo_total
++                precio_bruto_temp = precio_neto_final * 1.19
++                precio_bruto = math.ceil(precio_bruto_temp)
++
++            # === NUEVA LÓGICA DE REDONDEO ===
++            redondeo = calcular_redondeo(precio_bruto, costo_total, gastos_venta_pct, margen_objetivo=utilidad)
++
++            # === CORRECCIÓN: Costos de Venta ahora sobre el Redondeo (precio con IVA) ===
++            costos_venta_red = round(redondeo * gastos_venta_pct / 100, 2) if gastos_venta_pct > 0 else 0.0
++
++            precio_neto_red = redondeo / 1.19
++            utilidad_neta_red = round(precio_neto_red - costo_total - costos_venta_red, 2)
++            margen_real_red = round((utilidad_neta_red / precio_neto_red * 100), 2) if precio_neto_red > 0 else 0.0
++            iva_red = round(redondeo * 0.19, 2)
++
++            # Precio KG ahora se calcula sobre el precio redondeado
++            precio_kg_red = round(redondeo / sub_factor, 2) if sub_factor > 0 and redondeo > 0 else 0
++
++            resultados.append({
++                "N°": int(row["N°"]),
++                "Lote": lote,
++                "Producto": producto,
++                "Subproducto": sub_name,
++                "Costo Factor": round(costo_sub_neto, 2),
++                "Insumos + MOD y MOI": round(costo_insumos + costo_modmoi, 2),
++                "Costo Neto Total": round(costo_total, 2),
++                "Margen Configurado": round(utilidad, 2),
++                "Margen Real": margen_real_red,
++                "Utilidad Neta": utilidad_neta_red,
++                "IVA": iva_red,
++                "Costos de Venta": costos_venta_red,
++                "Precio Venta Neto": round(precio_neto_final, 2),
++                "Precio Venta Bruto": precio_bruto if utilidad > 0 else "",
++                "Redondeo": redondeo if utilidad > 0 else "",
++                "Precio KG": precio_kg_red if utilidad > 0 else ""
++            })
++
++    df_final = pd.DataFrame(resultados)
++
++    def format_currency(x):
++        if pd.isna(x) or x == "" or x == 0:
++            return ""
++        try:
++            return f"${float(x):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
++        except:
++            return str(x)
++
++    for col in ["Costo Factor", "Insumos + MOD y MOI", "Costo Neto Total", "Precio Venta Neto", "Costos de Venta", "IVA", "Utilidad Neta"]:
++        if col in df_final.columns:
++            df_final[col] = df_final[col].apply(format_currency)
++
++    for col in ["Precio Venta Bruto", "Redondeo", "Precio KG"]:
++        if col in df_final.columns:
++            df_final[col] = df_final[col].apply(lambda x: f"${int(round(float(x))):,}".replace(",", ".") if pd.notna(x) and x != "" and x != 0 else "")
++
++    # Formatear columnas de porcentaje con exactamente 2 decimales + %
++    for col in ["Margen Configurado", "Margen Real"]:
++        if col in df_final.columns:
++            df_final[col] = df_final[col].apply(lambda x: f"{float(x):.2f}%" if pd.notna(x) and x != "" else "")
++
++    return df_final
++
++
++def tabla_config(valores, columnas):
++    """Convierte lo leído de una hoja (lista de filas) en la tabla que espera calcular_precios_venta."""
++    if not valores or len(valores) < 2:
++        return pd.DataFrame(columns=columnas or [])
++    df = pd.DataFrame(valores[1:], columns=valores[0])
++    for col in df.columns:
++        df[col] = df[col].apply(normalize_numeric_string)
++    if columnas:
++        for c in columnas:
++            if c not in df.columns:
++                df[c] = ""
++    if "Código" in df.columns:
++        df["Código"] = df["Código"].astype(str)
++    if "Costo Neto Unitario" in df.columns and "Insumo" in df.columns:      # tabla insumos
++        df["Costo Neto Unitario"] = pd.to_numeric(df["Costo Neto Unitario"], errors="coerce").fillna(0)
++    return df
++
++
++def armar_historial(df_precios, fecha_llegada, fecha_recepcion, hist, det):
++    """Pura. Devuelve (hist_nuevo, det_nuevo, lote, n_productos, existia) para registrar un lote en
++    'historial_precios' + 'historial_detalle' (lo que lee Lista de Precios)."""
++    d = df_precios.rename(columns={"Precio Venta Bruto": "Bruto sin redondeo"}).rename(
++        columns={"Subproducto": "Productos", "Redondeo": "Precio Venta Bruto"})
++    ok = (d["Precio Venta Bruto"].astype(str).str.strip() != "") & (d["Precio KG"].astype(str).str.strip() != "")
++    d = d[ok].reset_index(drop=True)
++    if d.empty:
++        raise ValueError("no hay productos con precio de venta calculado (revisa que tengan margen configurado).")
++    d["N°"] = pd.to_numeric(d["N°"], errors="coerce").fillna(0).astype(int)
++    lote = str(d["Lote"].iloc[0]).strip()
++    fl = fecha_llegada.strftime("%Y-%m-%d")
++    fr = fecha_recepcion.strftime("%Y-%m-%d")
++    existia = bool((hist["lote"].astype(str).str.strip() == lote).any())
++    prods = [{"N°": int(r["N°"]), "Productos": str(r["Productos"]), "Precio Venta Bruto": str(r["Precio Venta Bruto"]),
++              "Precio KG": str(r["Precio KG"])} for _, r in d.iterrows()]
++    nuevo_h = pd.DataFrame([{"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr,
++                             "productos_json": json.dumps(prods, ensure_ascii=False)}])
++    hist = pd.concat([hist[hist["lote"].astype(str).str.strip() != lote], nuevo_h], ignore_index=True)
++    nuevo_d = pd.DataFrame({"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr}, index=d.index)
++    for c in ["N°", "Productos", "Precio Venta Bruto", "Precio KG"]:
++        nuevo_d[c] = d[c].values
++    for c in DET_COLS_LP:
++        nuevo_d[c] = d[c].astype(str).values if c in d.columns else ""
++    det = pd.concat([det[det["lote"].astype(str).str.strip() != lote], nuevo_d[DET_ALL]], ignore_index=True)
++    det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
++    return hist, det, lote, len(d), existia
 -- 
 2.43.0
 
