@@ -246,7 +246,7 @@ _NAVMAP = {"📥 Datos": [("Datos y ventas", 0)],
            "📊 Análisis": [("Cobertura", 1), ("Cambios de venta", "cv"), ("Productos no considerados", "nc")],
            "🛒 Plan de compra": [("Plan de compra", 2)],
            "📄 Pedidos": [("Órdenes de compra", 4), ("Logística y viajes", 5)],
-           "⚙️ Configuración": [("Proveedores y precios", 3), ("Procesados", 6)]}
+           "⚙️ Configuración": [("Proveedores y precios", 3)]}
 hc1, hc2, hc3, hc4 = st.columns([1.3, 6.4, 1.0, 0.7], vertical_alignment="center")
 hc1.markdown("#### 🛒 Compras")
 _g = hc2.radio("Sección", list(_NAVMAP), horizontal=True, key="cmp_grp", label_visibility="collapsed")
@@ -283,7 +283,7 @@ def _cargar_pesolog():
 if "cmp_pesolog" not in ss:
     ss.cmp_pesolog = _cargar_pesolog()
 
-_SECC = ["📥 1. Datos y ventas", "📊 2. Cobertura", "🛒 3. Plan de compra", "🏷️ 4. Proveedores y precios", "📄 5. Orden de compra", "🚚 6. Logística", "🧪 7. Procesados"]
+_SECC = ["📥 1. Datos y ventas", "📊 2. Cobertura", "🛒 3. Plan de compra", "🏷️ 4. Proveedores y precios", "📄 5. Orden de compra", "🚚 6. Logística"]
 # Streamlit borra el estado de los widgets que no se dibujan; con esto se conservan al cambiar de sección
 for _k in ("plan_tipos",):
     if _k in ss:
@@ -529,6 +529,13 @@ def _prov_bajo_minimo(df):
 # =====================================================================================
 # TAB 1 - DATOS
 # =====================================================================================
+# Si en ⚙️ Configuración → Procesados se editaron recetas, se recalcula el análisis en curso con las recetas nuevas.
+if ss.pop("cmp_recetas_dirty", False):
+    _cf_ = ss.get("cmp_cal_fut")
+    if "cmp_base" in ss and _cf_ is not None and len(_cf_):
+        ss.cmp_nec = _nec_completa(ss.cmp_base, float(_cf_.loc[_cf_["Incluir"], "Peso"].sum()), float(ss.get("_k_col", 10.0)))
+        ss.pop("cmp_plan_cache_key", None)
+
 if _nav == _SECC[0]:
     if ss.get("cmp_msg_ses"):
         (st.success if ss.cmp_msg_ses[0] else st.error)(ss.cmp_msg_ses[1])
@@ -1275,7 +1282,7 @@ def _plan_panel():
                     f"hasta el {ss.get('_k_temp_fin'):%d/%m/%Y}. Con la compra normal se pedirían {_num(_t1['Comprar normal kg'], 1)} kg/uni.; "
                     f"con temporada, {_num(_t1['Comprar kg'], 1)}.")
         if _pp_map.get(cur, 0) > 0:
-            st.info(f"🧪 Incluye {_num(_pp_map[cur], 1)} kg/uni. de demanda por productos procesados que usan este ingrediente (⚙️ Configuración → Procesados).")
+            st.info(f"🧪 Incluye {_num(_pp_map[cur], 1)} kg/uni. de demanda por productos procesados que usan este ingrediente (módulo ⚙️ 6. Configuración → Procesados).")
         if cur in _sg_set:
             st.info("📌 Agregado a mano a este análisis: se pide como mínimo la cantidad que definiste en «Productos no considerados».")
         if _alerta_map.get(cur) in ("🔴", "🟢"):
@@ -1421,7 +1428,7 @@ if _nav == _SECC[2]:
 # =====================================================================================
 if _nav == _SECC[3]:
     st.markdown("##### " + "Base de proveedores y precios (neto por kg / unidad)")
-    sub1, sub_cond, sub2, sub3 = st.tabs(["Precios por proveedor", "Condiciones de Proveedor", "Formatos (kg por bulto)", "Importar desde tu Excel"])
+    sub1, sub_cond, sub2 = st.tabs(["Precios por proveedor", "Condiciones de Proveedor", "Formatos (kg por bulto)"])
 
     with sub1:
         st.caption("Una fila por producto + proveedor + formato. *Disponible = No* marca quiebre. "
@@ -1567,30 +1574,6 @@ if _nav == _SECC[3]:
             ss.cmp_formatos = edf[cc.COLS_FORMATOS].reset_index(drop=True)
             st.toast("✅ Formatos guardados", icon="✅")
             st.rerun()
-
-    with sub3:
-        st.caption("Sube tu *COMPRAS Análisis Reposición de Stock* (.xlsm). Se convierte la matriz Producto × Proveedor a la tabla "
-                   "de abajo (1 = quiebre). El formato de cada producto se toma del más usado en tu hoja Cotizaciones.")
-        up = st.file_uploader("Excel de compras", type=["xlsm", "xlsx"], key="up_migr")
-        if up is not None:
-            try:
-                p_new, f_new, stt = cc.migrar_excel_compras(up)
-                st.write(f"**{stt['productos']}** productos · **{stt['ofertas']}** ofertas · **{stt['quiebres']}** quiebres · "
-                         f"**{stt['sin_formato']}** ofertas sin formato · **{len(f_new)}** formatos")
-                modo = st.radio("Al guardar", ["Reemplazar lo existente", "Agregar sólo lo que no existe"], horizontal=True)
-                if st.button("⬆️ Guardar en Google Sheets", type="primary", key="do_migr"):
-                    if modo.startswith("Agregar") and not df_precios_db.empty:
-                        key = lambda df: df["Producto"].map(cc.norm) + "|" + df["Proveedor"].map(cc.norm)
-                        p_new = p_new[~key(p_new).isin(set(key(df_precios_db)))]
-                        p_new = pd.concat([df_precios_db, p_new], ignore_index=True)
-                        f_new = pd.concat([df_formatos_db, f_new], ignore_index=True).drop_duplicates("Formato")
-                    _cmp_save(cc.SH_PRECIOS, p_new[cc.COLS_PRECIOS], force=True)
-                    _cmp_save(cc.SH_FORMATOS, f_new[cc.COLS_FORMATOS])
-                    ss.cmp_precios, ss.cmp_formatos = p_new[cc.COLS_PRECIOS].reset_index(drop=True), f_new[cc.COLS_FORMATOS].reset_index(drop=True)
-                    st.success("✅ Importado")
-                    st.rerun()
-            except Exception as e:
-                st.error(f"No pude importar: {e}")
 
     with sub_cond:
         st.markdown("#### Condiciones de Proveedor")
@@ -2434,86 +2417,6 @@ if _nav == _SECC[5]:
 # =====================================================================================
 # TAB 7 - PROCESADOS (recetas: mix de frutos secos, granolas, etc.)
 # =====================================================================================
-if _nav == _SECC[6]:
-    st.markdown("##### " + "Productos procesados: de qué están hechos")
-    st.caption("Para los productos que tú preparas (Mix Frutos Secos, Granola Mix…): define qué ingredientes lleva y qué % de cada uno. "
-               "El procesado ya no se compra: lo que haya que fabricar se suma a la compra de sus ingredientes en el Plan de compra. "
-               "Los porcentajes son sobre el peso del producto terminado (10 kg de mix con 10 % de almendras = 1 kg de almendras).")
-    if "cmp_nec" not in ss:
-        st.info("Primero define la cobertura en 📊 Análisis → Cobertura.")
-        st.stop()
-    _nec7 = ss.cmp_nec
-    _bases = sorted(_nec7["Base"].unique())
-    _b2c = dict(zip(_nec7["Base"], _nec7["Clave"]))
-    _rec = ss.get("cmp_recetas")
-    _rec = _rec if _rec is not None else pd.DataFrame(columns=cc.COLS_RECETAS)
-    if ss.get("cmp_msg_rec"):
-        (st.success if ss.cmp_msg_rec.startswith("✅") else st.error)(ss.cmp_msg_rec)
-        ss.cmp_msg_rec = None
-
-    _con_rec = sorted(_rec["Producto"].unique())
-    pr_sel = st.selectbox("Producto procesado (el que preparas)", _bases, index=None, placeholder="Escribe para buscar… (los que ya tienen receta: " +
-                          (", ".join(_con_rec[:4]) + ("…" if len(_con_rec) > 4 else "") if _con_rec else "ninguno todavía") + ")", key="rec_prod")
-    if pr_sel:
-        _ex = _rec[_rec["Producto"] == pr_sel]
-        _ini = pd.DataFrame({"Ingrediente": _ex["Ingrediente"].tolist(), "Porcentaje": pd.to_numeric(_ex["Porcentaje"], errors="coerce").fillna(0.0).tolist()})
-        if _ini.empty:
-            _ini = pd.DataFrame({"Ingrediente": pd.Series(dtype=str), "Porcentaje": pd.Series(dtype=float)})
-        with st.form(f"form_rec_{_b2c[pr_sel]}"):
-            st.markdown(f"**Ingredientes de {pr_sel}** (agrega filas con el + de la tabla)")
-            ed_r = st.data_editor(_ini, num_rows="dynamic", hide_index=True, use_container_width=True, key=f"ed_rec_{_b2c[pr_sel]}",
-                                  column_config={"Ingrediente": st.column_config.SelectboxColumn("Ingrediente", options=[b for b in _bases if b != pr_sel], required=True,
-                                                                                                  help="Producto base (sin formato) que se usa como materia prima."),
-                                                 "Porcentaje": st.column_config.NumberColumn("% del producto terminado", min_value=0.0, max_value=100.0,
-                                                                                              step=1.0, format="%.1f", required=True)})
-            g1, g2 = st.columns(2)
-            ok_r = g1.form_submit_button("💾 Guardar receta", type="primary", use_container_width=True)
-            del_r = g2.form_submit_button("🗑️ Eliminar receta", use_container_width=True)
-        _tot = float(pd.to_numeric(ed_r["Porcentaje"], errors="coerce").fillna(0).sum()) if len(ed_r) else 0.0
-        if _tot > 100.0001:
-            st.warning(f"Los porcentajes suman {_tot:.1f} %: es más de 100 %.")
-        else:
-            st.caption(f"Suma actual: {_tot:.1f} % (lo que falte hasta 100 % no se compra, por ejemplo envase o merma).")
-        if ok_r or del_r:
-            _resto = _rec[_rec["Producto"] != pr_sel]
-            _nuevas = []
-            if ok_r:
-                for r_ in ed_r.itertuples():
-                    if r_.Ingrediente and pd.notna(r_.Porcentaje) and r_.Porcentaje > 0 and r_.Ingrediente in _b2c:
-                        _nuevas.append({"Producto": pr_sel, "Clave": _b2c[pr_sel], "Ingrediente": r_.Ingrediente,
-                                        "Clave ing": _b2c[r_.Ingrediente], "Porcentaje": float(r_.Porcentaje), "Nota": ""})
-            _all = pd.concat([_resto, pd.DataFrame(_nuevas, columns=cc.COLS_RECETAS)], ignore_index=True)[cc.COLS_RECETAS]
-            try:
-                _cmp_save(cc.SH_RECETAS, _all)
-                ss.cmp_recetas = _all
-                _recalc_nec()
-                ss.cmp_msg_rec = (f"✅ Receta de {pr_sel} guardada ({len(_nuevas)} ingredientes)." if ok_r and _nuevas
-                                  else f"✅ Receta de {pr_sel} eliminada.")
-            except Exception as e:
-                ss.cmp_msg_rec = f"❌ No pude guardar en Google Sheets: {e}"
-            st.rerun()
-
-    if len(_rec):
-        st.markdown("#### Recetas guardadas")
-        _res = _rec.assign(P=pd.to_numeric(_rec["Porcentaje"], errors="coerce")).groupby("Producto").agg(
-            Ingredientes=("Ingrediente", "count"), Suma=("P", "sum")).reset_index()
-        _prod = _nec7.set_index("Base")["Producción kg"].to_dict()
-        _res["A producir (kg)"] = _res["Producto"].map(_prod).fillna(0.0)
-        _res["Detalle"] = _res["Producto"].map(lambda p: " · ".join(f"{i} {float(q):g}%" for i, q in
-                                                                      zip(_rec.loc[_rec["Producto"] == p, "Ingrediente"], _rec.loc[_rec["Producto"] == p, "Porcentaje"])))
-        st.dataframe(_res.rename(columns={"Suma": "Suma %"}), hide_index=True, use_container_width=True,
-                     column_config={"Suma %": st.column_config.NumberColumn(format="%.1f"), "A producir (kg)": st.column_config.NumberColumn(format="%.1f")})
-        _ing = _nec7[_nec7["Por procesados kg"] > 0][["Base", "Tipo", "Stock kg", "Por procesados kg", "Comprar kg"]]
-        if len(_ing):
-            st.markdown("#### Efecto en la compra de ingredientes")
-            st.dataframe(_ing.sort_values("Por procesados kg", ascending=False).rename(columns={
-                "Base": "Ingrediente", "Stock kg": "Stock kg/uni.", "Por procesados kg": "Demanda por procesados kg", "Comprar kg": "Comprar total kg"}),
-                hide_index=True, use_container_width=True)
-            st.caption("«Comprar total» ya incluye la venta propia del ingrediente más lo que consumen los procesados, descontando su stock.")
-    else:
-        st.info("Aún no hay recetas. Elige un producto procesado arriba y agrega sus ingredientes.")
-
-
 # =====================================================================================
 # PRODUCTOS NO CONSIDERADOS (pestaña de Análisis)
 # =====================================================================================

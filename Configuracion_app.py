@@ -1,4 +1,5 @@
 import streamlit as st
+import compras_core as cc
 import pandas as pd
 from io import BytesIO
 import re
@@ -235,9 +236,9 @@ def load_df(sheet_name, columns=None):
     return df
 
 # ===================== MÓDULO CONFIGURACIÓN (solo Modo Administrador) =====================
-# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes.
+# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes y compras_recetas (Procesados).
 # Usa las mismas claves de session_state que la Calculadora, así ambos módulos ven los datos al día.
-subtab1, subtab2, subtab3, subtab4 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes"])
+subtab1, subtab2, subtab3, subtab4, subtab5 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados"])
 
 with subtab1:
     st.subheader("📋 Identificador")
@@ -575,3 +576,116 @@ with subtab4:
         editable_cols=[c for c in df_to_show.columns if c != "Seleccionar"],
     )
 
+with subtab5:
+    st.subheader("🧪 Procesados: de qué están hechos")
+    st.caption("Para los productos que tú preparas (Mix Frutos Secos, Granola Mix…): define qué ingredientes lleva y qué % de cada uno. "
+               "El procesado ya no se compra: lo que haya que fabricar se suma a la compra de sus ingredientes en el Plan de compra. "
+               "Los porcentajes son sobre el peso del producto terminado (10 kg de mix con 10 % de almendras = 1 kg de almendras).")
+
+    def _rec_leer(nombre, columnas):
+        try:
+            vals = _retry(spreadsheet.worksheet, nombre).get_all_values()
+        except WorksheetNotFound:
+            return pd.DataFrame(columns=columnas)
+        except Exception as e:
+            st.error(f"❌ No se pudo leer la hoja '{nombre}' ({e}). Recarga la página; no se modificó nada.")
+            st.stop()
+        if len(vals) < 2:
+            return pd.DataFrame(columns=columnas)
+        d = pd.DataFrame(vals[1:], columns=vals[0])
+        for c in columnas:
+            if c not in d.columns:
+                d[c] = ""
+        return d
+
+    # Misma clave de sesión que usa Compras: ambos módulos ven las recetas al día.
+    if "cmp_recetas" not in st.session_state:
+        st.session_state["cmp_recetas"] = _rec_leer(cc.SH_RECETAS, cc.COLS_RECETAS)
+    _rec = st.session_state["cmp_recetas"]
+
+    # Lista de productos base: hoja 'productos' (Identificador) + productos que ya tienen proveedor en Compras.
+    if "_cfg_prov_prods" not in st.session_state:
+        _pp = _rec_leer(cc.SH_PRECIOS, ["Producto"])
+        st.session_state["_cfg_prov_prods"] = _pp["Producto"].astype(str).tolist() if "Producto" in _pp.columns else []
+    _nombres = list(st.session_state["_cfg_prov_prods"])
+    _idf = st.session_state.get("bdb_full_df", pd.DataFrame())
+    for _c in ["PRODUCTO"] + [f"SUB{i}" for i in range(1, 7)]:
+        if _c in _idf.columns:
+            _nombres += _idf[_c].astype(str).tolist()
+    _b2c = {}
+    for _n in _nombres:
+        _n = str(_n).strip()
+        if not _n or _n.lower() in ("nan", "none"):
+            continue
+        _base = cc.split_producto(_n)[0]
+        if _base:
+            _b2c.setdefault(_base, cc.norm(_base))
+    for _r in _rec.to_dict("records"):                   # que nunca falten los que ya tienen receta
+        _b2c.setdefault(str(_r["Producto"]), str(_r["Clave"]) or cc.norm(_r["Producto"]))
+        _b2c.setdefault(str(_r["Ingrediente"]), str(_r["Clave ing"]) or cc.norm(_r["Ingrediente"]))
+    _bases = sorted(_b2c, key=lambda s: cc.norm(s))
+
+    _msg = st.session_state.pop("cfg_msg_rec", None)
+    if _msg:
+        (st.success if _msg.startswith("✅") else st.error)(_msg)
+
+    _con_rec = sorted(_rec["Producto"].unique())
+    pr_sel = st.selectbox("Producto procesado (el que preparas)", _bases, index=None,
+                          placeholder="Escribe para buscar… (los que ya tienen receta: " +
+                          (", ".join(_con_rec[:4]) + ("…" if len(_con_rec) > 4 else "") if _con_rec else "ninguno todavía") + ")",
+                          key="rec_prod")
+    if pr_sel:
+        _ex = _rec[_rec["Producto"] == pr_sel]
+        _ini = pd.DataFrame({"Ingrediente": _ex["Ingrediente"].tolist(),
+                             "Porcentaje": pd.to_numeric(_ex["Porcentaje"], errors="coerce").fillna(0.0).tolist()})
+        if _ini.empty:
+            _ini = pd.DataFrame({"Ingrediente": pd.Series(dtype=str), "Porcentaje": pd.Series(dtype=float)})
+        with st.form(f"form_rec_{_b2c[pr_sel]}"):
+            st.markdown(f"**Ingredientes de {pr_sel}** (agrega filas con el + de la tabla)")
+            ed_r = st.data_editor(
+                _ini, num_rows="dynamic", hide_index=True, use_container_width=True, key=f"ed_rec_{_b2c[pr_sel]}",
+                column_config={
+                    "Ingrediente": st.column_config.SelectboxColumn(
+                        "Ingrediente", options=[b for b in _bases if b != pr_sel], required=True,
+                        help="Producto base (sin formato) que se usa como materia prima."),
+                    "Porcentaje": st.column_config.NumberColumn(
+                        "% del producto terminado", min_value=0.0, max_value=100.0, step=1.0, format="%.1f", required=True)})
+            g1, g2 = st.columns(2)
+            ok_r = g1.form_submit_button("💾 Guardar receta", type="primary", use_container_width=True)
+            del_r = g2.form_submit_button("🗑️ Eliminar receta", use_container_width=True)
+        _tot = float(pd.to_numeric(ed_r["Porcentaje"], errors="coerce").fillna(0).sum()) if len(ed_r) else 0.0
+        if _tot > 100.0001:
+            st.warning(f"Los porcentajes suman {_tot:.1f} %: es más de 100 %.")
+        else:
+            st.caption(f"Suma actual: {_tot:.1f} % (lo que falte hasta 100 % no se compra, por ejemplo envase o merma).")
+        if ok_r or del_r:
+            _resto = _rec[_rec["Producto"] != pr_sel]
+            _nuevas = []
+            if ok_r:
+                for r_ in ed_r.itertuples():
+                    if r_.Ingrediente and pd.notna(r_.Porcentaje) and r_.Porcentaje > 0 and r_.Ingrediente in _b2c:
+                        _nuevas.append({"Producto": pr_sel, "Clave": _b2c[pr_sel], "Ingrediente": r_.Ingrediente,
+                                        "Clave ing": _b2c[r_.Ingrediente], "Porcentaje": float(r_.Porcentaje), "Nota": ""})
+            _all = pd.concat([_resto, pd.DataFrame(_nuevas, columns=cc.COLS_RECETAS)], ignore_index=True)[cc.COLS_RECETAS]
+            try:
+                save_df(_all, cc.SH_RECETAS, allow_empty=True)     # guardado seguro: deja respaldo en _backup_compras_recetas
+                st.session_state["cmp_recetas"] = _all
+                st.session_state["cmp_recetas_dirty"] = True       # Compras recalcula su análisis con las recetas nuevas
+                st.session_state["cfg_msg_rec"] = (f"✅ Receta de {pr_sel} guardada ({len(_nuevas)} ingredientes)." if ok_r and _nuevas
+                                                   else f"✅ Receta de {pr_sel} eliminada.")
+            except Exception as e:
+                st.session_state["cfg_msg_rec"] = f"❌ No pude guardar en Google Sheets (la hoja quedó intacta): {e}"
+            st.rerun()
+
+    if len(_rec):
+        st.markdown("#### Recetas guardadas")
+        _res = _rec.assign(P=pd.to_numeric(_rec["Porcentaje"], errors="coerce")).groupby("Producto").agg(
+            Ingredientes=("Ingrediente", "count"), Suma=("P", "sum")).reset_index()
+        _res["Detalle"] = _res["Producto"].map(lambda p: " · ".join(
+            f"{i} {float(q):g}%" for i, q in zip(_rec.loc[_rec["Producto"] == p, "Ingrediente"],
+                                                  _rec.loc[_rec["Producto"] == p, "Porcentaje"])))
+        st.dataframe(_res.rename(columns={"Suma": "Suma %"}), hide_index=True, use_container_width=True,
+                     column_config={"Suma %": st.column_config.NumberColumn(format="%.1f")})
+        st.caption("El efecto en la compra de ingredientes se ve en Compras → Plan de compra.")
+    else:
+        st.info("Aún no hay recetas. Elige un producto procesado arriba y agrega sus ingredientes.")
