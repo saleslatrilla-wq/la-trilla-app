@@ -263,9 +263,10 @@ def tabla_config(valores, columnas):
     return df
 
 
-def armar_historial(df_precios, fecha_llegada, fecha_recepcion, hist, det):
+def armar_historial(df_precios, fecha_llegada, fecha_recepcion, hist, det, fusionar=False):
     """Pura. Devuelve (hist_nuevo, det_nuevo, lote, n_productos, existia) para registrar un lote en
-    'historial_precios' + 'historial_detalle' (lo que lee Lista de Precios)."""
+    'historial_precios' + 'historial_detalle' (lo que lee Lista de Precios).
+    fusionar=True: si el lote ya existe (p. ej. dos mix el mismo día), agrega estos productos al lote en vez de reemplazarlo."""
     d = df_precios.rename(columns={"Precio Venta Bruto": "Bruto sin redondeo"}).rename(
         columns={"Subproducto": "Productos", "Redondeo": "Precio Venta Bruto"})
     ok = (d["Precio Venta Bruto"].astype(str).str.strip() != "") & (d["Precio KG"].astype(str).str.strip() != "")
@@ -276,17 +277,34 @@ def armar_historial(df_precios, fecha_llegada, fecha_recepcion, hist, det):
     lote = str(d["Lote"].iloc[0]).strip()
     fl = fecha_llegada.strftime("%Y-%m-%d")
     fr = fecha_recepcion.strftime("%Y-%m-%d")
-    existia = bool((hist["lote"].astype(str).str.strip() == lote).any())
+    mask_h = hist["lote"].astype(str).str.strip() == lote
+    existia = bool(mask_h.any())
     prods = [{"N°": int(r["N°"]), "Productos": str(r["Productos"]), "Precio Venta Bruto": str(r["Precio Venta Bruto"]),
               "Precio KG": str(r["Precio KG"])} for _, r in d.iterrows()]
+    off = 0
+    nombres = {p["Productos"] for p in prods}
+    if fusionar and existia:
+        try:
+            prev = json.loads(hist.loc[mask_h, "productos_json"].iloc[0] or "[]")
+        except Exception:
+            prev = []
+        prev = [p for p in prev if str(p.get("Productos")) not in nombres]
+        off = max([int(p.get("N°", 0)) for p in prev], default=0)
+        for p in prods:
+            p["N°"] += off
+        prods = prev + prods
     nuevo_h = pd.DataFrame([{"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr,
                              "productos_json": json.dumps(prods, ensure_ascii=False)}])
-    hist = pd.concat([hist[hist["lote"].astype(str).str.strip() != lote], nuevo_h], ignore_index=True)
+    hist = pd.concat([hist[~mask_h], nuevo_h], ignore_index=True)
     nuevo_d = pd.DataFrame({"lote": lote, "fecha_llegada": fl, "fecha_recepcion": fr}, index=d.index)
     for c in ["N°", "Productos", "Precio Venta Bruto", "Precio KG"]:
         nuevo_d[c] = d[c].values
+    nuevo_d["N°"] = nuevo_d["N°"].astype(int) + off
     for c in DET_COLS_LP:
         nuevo_d[c] = d[c].astype(str).values if c in d.columns else ""
-    det = pd.concat([det[det["lote"].astype(str).str.strip() != lote], nuevo_d[DET_ALL]], ignore_index=True)
+    mask_d = det["lote"].astype(str).str.strip() == lote
+    if fusionar and existia:
+        mask_d = mask_d & det["Productos"].astype(str).isin(nombres)       # se conservan los demás productos del lote
+    det = pd.concat([det[~mask_d], nuevo_d[DET_ALL]], ignore_index=True)
     det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
     return hist, det, lote, len(d), existia
