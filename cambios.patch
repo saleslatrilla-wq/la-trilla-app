@@ -1595,7 +1595,7 @@ index 5acd5ae..f960c62 100644
 +    with open("Configuracion_app.py", "r", encoding="utf-8") as f:
 +        exec(f.read())
 diff --git a/Produccion_app.py b/Produccion_app.py
-index 2046926..d363ae2 100644
+index 2046926..58c227d 100644
 --- a/Produccion_app.py
 +++ b/Produccion_app.py
 @@ -6,12 +6,16 @@ from zoneinfo import ZoneInfo
@@ -1832,10 +1832,10 @@ index 2046926..d363ae2 100644
 +
 +    st.markdown(f"**{mix}** · {pc.fmt(kg_tot)} kg")
 +
-+    W = [3.0, 1.0, 4.6, 2.2, 1.1]
++    W = [0.55, 0.9, 3.3, 1.45, 5.3]            # Varios | Kg | Ingrediente | Lote | Sale de
 +    with st.container(border=True):
 +        h = st.columns(W)
-+        for c, txt in zip(h, ["Ingrediente", "Kg", "Sale de (automático)", "Lote", "Varios"]):
++        for c, txt in zip(h, ["Varios", "Kg", "Ingrediente", "Lote", "Sale de (automático)"]):
 +            c.caption(f"**{txt}**")
 +        for ri in ings:
 +            ing, pct = ri.Ingrediente, float(ri.Porcentaje)
@@ -1848,10 +1848,10 @@ index 2046926..d363ae2 100644
 +            etiquetas = [e for e, _, _ in lotes]
 +            f = st.columns(W, vertical_alignment="center")
 +            if not madres or not lotes:
-+                f[0].markdown(f"🔴 **{ing}**")
++                f[2].markdown(f"🔴 **{ing}**")
 +                f[1].markdown(f"**{pc.fmt(req)}**")
 +                msg = "no existe en productos/stock" if not madres else "sin lote recepcionado"
-+                f[2].markdown(f"<span style='color:#c0392b;font-size:0.85rem'>⚠️ {msg} — avisa al administrador</span>", unsafe_allow_html=True)
++                f[4].markdown(f"<span style='color:#c0392b;font-size:0.85rem'>⚠️ {msg} — avisa al administrador</span>", unsafe_allow_html=True)
 +                problemas.append(f"{ing}: {msg}")
 +                continue
 +
@@ -1871,7 +1871,7 @@ index 2046926..d363ae2 100644
 +
 +            # ---- lote (para costos): uno solo, o varios con kg manual ----
 +            base = f"mix_{mix}_{ing}_{kg_tot}"
-+            multi = f[4].checkbox("Varios", key=f"{base}_multi", label_visibility="collapsed", help="Marca si usas más de un lote de este ingrediente")
++            multi = f[0].checkbox("Varios", key=f"{base}_multi", label_visibility="collapsed", help="Marca si usas más de un lote de este ingrediente")
 +            asignado = req
 +            if not multi:
 +                l_sel = f[3].selectbox("Lote", etiquetas, key=f"{base}_l0", label_visibility="collapsed")
@@ -1882,7 +1882,7 @@ index 2046926..d363ae2 100644
 +                asignado = 0.0
 +                for j in range(nl):
 +                    g = st.columns(W, vertical_alignment="center")
-+                    g[0].caption(f"↳ lote {j + 1}")
++                    g[2].caption(f"↳ lote {j + 1}")
 +                    kg = g[1].number_input(f"Kg lote {j + 1}", min_value=0.0, value=float(req) if j == 0 else 0.0, step=0.5,
 +                                           format="%.2f", key=f"{base}_k{j}", label_visibility="collapsed")
 +                    l_sel = g[3].selectbox(f"Lote {j + 1}", etiquetas, index=min(j, len(etiquetas) - 1), key=f"{base}_l{j}",
@@ -1891,10 +1891,10 @@ index 2046926..d363ae2 100644
 +                    if kg > 0:
 +                        lotes_uso.append({"ingrediente": ing, "lote": lote_lbl[l_sel][0], "kg": float(kg), "costo_kg": float(lote_lbl[l_sel][1])})
 +                    if j == nl - 1:
-+                        if g[2].button("➕ lote", key=f"{base}_add"):
++                        if g[4].button("➕ lote", key=f"{base}_add"):
 +                            st.session_state[f"{base}_n"] = nl + 1
 +                            st.rerun()
-+                        if nl > 2 and g[4].button("➖", key=f"{base}_del"):
++                        if nl > 2 and g[0].button("➖", key=f"{base}_del"):
 +                            st.session_state[f"{base}_n"] = nl - 1
 +                            st.rerun()
 +                asignado = round(asignado, 3)
@@ -1912,9 +1912,9 @@ index 2046926..d363ae2 100644
 +            else:
 +                icono = "✅"
 +                n_ok += 1
-+            f[0].markdown(f"{icono} **{ing}**")
++            f[2].markdown(f"{icono} **{ing}**")
 +            f[1].markdown(f"**{pc.fmt(req)}**")
-+            f[2].markdown(f"<span style='font-size:0.85rem'>{'  ·  '.join(partes) if partes else '—'}</span>", unsafe_allow_html=True)
++            f[4].markdown(f"<span style='font-size:0.85rem'>{'  ·  '.join(partes) if partes else '—'}</span>", unsafe_allow_html=True)
 +            ok_total += max(0.0, min(req - falta, asignado))
 +
 +    pct = (ok_total / req_total) if req_total > 0 else 0.0
