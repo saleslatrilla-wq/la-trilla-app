@@ -98,7 +98,8 @@ modulo = st.sidebar.selectbox(
         "🏭 2. Producción / Envasado",
         "📊 3. Calculadora de Precios",
         "📦 4. Pedidos",
-        "🛒 5. Compras"
+        "🛒 5. Compras",
+        "⚙️ 6. Configuración"
     ]
 )
 
@@ -121,7 +122,7 @@ with st.sidebar.expander("🔓 Modo Administrador activo" if st.session_state.ad
             else:
                 st.error("❌ Contraseña incorrecta")
     else:
-        st.success("Acceso a: Administración (Lista de Precios), Calculadora y Compras")
+        st.success("Acceso a: Administración (Lista de Precios), Calculadora, Compras y Configuración")
         if st.button("🔒 Desactivar Modo Administrador", use_container_width=True):
             st.session_state.admin_mode = False
             st.rerun()
@@ -154,4 +155,9 @@ elif modulo == "📦 4. Pedidos":
 elif modulo == "🛒 5. Compras":
     _requiere_admin("Compras")
     with open("Compras_app.py", "r", encoding="utf-8") as f:
+        exec(f.read())
+
+elif modulo == "⚙️ 6. Configuración":
+    _requiere_admin("Configuración")
+    with open("Configuracion_app.py", "r", encoding="utf-8") as f:
         exec(f.read())
