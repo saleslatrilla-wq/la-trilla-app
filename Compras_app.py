@@ -716,7 +716,7 @@ if _nav == _SECC[0]:
         if not sin_fmt.empty:
             with st.expander(f"⚠️ {len(sin_fmt)} productos con formato desconocido (no se pueden pasar a kg)"):
                 st.dataframe(sin_fmt, hide_index=True, use_container_width=True)
-                st.caption("Agrega el formato en la ⚙️ Configuración → Proveedores y precios → Formatos (ej: 'Env. 250gr' = 0.25).")
+                st.caption("Agrega el formato en el módulo ⚙️ 6. Configuración → Formatos (ej: 'Env. 250gr' = 0.25).")
 
 # =====================================================================================
 # TAB 2 - COBERTURA
@@ -1428,7 +1428,7 @@ if _nav == _SECC[2]:
 # =====================================================================================
 if _nav == _SECC[3]:
     st.markdown("##### " + "Base de proveedores y precios (neto por kg / unidad)")
-    sub1, sub_cond, sub2 = st.tabs(["Precios por proveedor", "Condiciones de Proveedor", "Formatos (kg por bulto)"])
+    sub1, sub_cond = st.tabs(["Precios por proveedor", "Condiciones de Proveedor"])
 
     with sub1:
         st.caption("Una fila por producto + proveedor + formato. *Disponible = No* marca quiebre. "
@@ -1562,18 +1562,6 @@ if _nav == _SECC[3]:
                 ss.cmp_dirty = False
                 st.toast("✅ Precios guardados", icon="✅")
                 st.rerun()
-
-    with sub2:
-        st.caption("Cuántos kg (o unidades) trae cada formato. Se usa para pasar ventas y compras a kg.")
-        fd = df_formatos_db.copy()
-        fd["Kg por bulto"] = fd["Kg por bulto"].map(lambda x: cc.to_float(x, float("nan")))
-        edf = st.data_editor(fd, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_formatos")
-        if st.button("💾 Guardar formatos", type="primary", key="save_formatos"):
-            edf = edf.dropna(subset=["Formato"])
-            _cmp_save(cc.SH_FORMATOS, edf[cc.COLS_FORMATOS])
-            ss.cmp_formatos = edf[cc.COLS_FORMATOS].reset_index(drop=True)
-            st.toast("✅ Formatos guardados", icon="✅")
-            st.rerun()
 
     with sub_cond:
         st.markdown("#### Condiciones de Proveedor")

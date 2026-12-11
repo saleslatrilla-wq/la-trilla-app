@@ -236,9 +236,9 @@ def load_df(sheet_name, columns=None):
     return df
 
 # ===================== MÓDULO CONFIGURACIÓN (solo Modo Administrador) =====================
-# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes y compras_recetas (Procesados).
+# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes compras_recetas (Procesados) y compras_formatos (Formatos).
 # Usa las mismas claves de session_state que la Calculadora, así ambos módulos ven los datos al día.
-subtab1, subtab2, subtab3, subtab4, subtab5 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados"])
+subtab1, subtab2, subtab3, subtab4, subtab5, subtab6 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados", "📐 Formatos"])
 
 with subtab1:
     st.subheader("📋 Identificador")
@@ -689,3 +689,23 @@ with subtab5:
         st.caption("El efecto en la compra de ingredientes se ve en Compras → Plan de compra.")
     else:
         st.info("Aún no hay recetas. Elige un producto procesado arriba y agrega sus ingredientes.")
+
+with subtab6:
+    st.subheader("📐 Formatos (kg por bulto)")
+    st.caption("Cuántos kg (o unidades) trae cada formato. Se usa para pasar ventas y compras a kg.")
+    # Misma clave de sesión que usa Compras: ambos módulos ven los formatos al día.
+    if "cmp_formatos" not in st.session_state:
+        st.session_state["cmp_formatos"] = _rec_leer(cc.SH_FORMATOS, cc.COLS_FORMATOS)
+    fd = st.session_state["cmp_formatos"].copy()
+    fd["Kg por bulto"] = fd["Kg por bulto"].map(lambda x: cc.to_float(x, float("nan")))
+    edf = st.data_editor(fd[cc.COLS_FORMATOS], num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_formatos")
+    if st.button("💾 Guardar formatos", type="primary", key="save_formatos"):
+        edf = edf.dropna(subset=["Formato"])
+        try:
+            save_df(edf[cc.COLS_FORMATOS].reset_index(drop=True), cc.SH_FORMATOS, allow_empty=True)   # respaldo en _backup_compras_formatos
+        except Exception as e:
+            st.error(f"❌ No se guardó nada (la hoja quedó intacta): {e}")
+        else:
+            st.session_state["cmp_formatos"] = edf[cc.COLS_FORMATOS].reset_index(drop=True)
+            st.toast("✅ Formatos guardados", icon="✅")
+            st.rerun()

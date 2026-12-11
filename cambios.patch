@@ -1,18 +1,18 @@
-From 25e4dae26a7b2bfa7394429a0fa663299636b9e3 Mon Sep 17 00:00:00 2001
+From 6fba0de08877357c4d9d203c9e727a395f59b04e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Fri, 11 Dec 2026 12:49:46 -0300
-Subject: [PATCH] =?UTF-8?q?M=C3=B3dulo=20Configuraci=C3=B3n=20(admin)=20co?=
- =?UTF-8?q?n=20Procesados;=20Compras=20sin=20Importar=20ni=20Procesados?=
+Date: Fri, 11 Dec 2026 12:56:39 -0300
+Subject: [PATCH] =?UTF-8?q?Configuraci=C3=B3n:=20Procesados=20y=20Formatos?=
+ =?UTF-8?q?;=20Compras=20sin=20Importar/Procesados/Formatos?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 ---
  Calculadora_Precios_app.py | 378 ++------------------
- Compras_app.py             | 119 +------
- Configuracion_app.py       | 691 +++++++++++++++++++++++++++++++++++++
+ Compras_app.py             | 133 +------
+ Configuracion_app.py       | 711 +++++++++++++++++++++++++++++++++++++
  La_Trilla_app.py           |  10 +-
- 4 files changed, 741 insertions(+), 457 deletions(-)
+ 4 files changed, 762 insertions(+), 470 deletions(-)
  create mode 100644 Configuracion_app.py
 
 diff --git a/Calculadora_Precios_app.py b/Calculadora_Precios_app.py
@@ -418,7 +418,7 @@ index 524a2ec..7c4f6f0 100644
      def safe_float(val):
          if pd.isna(val) or str(val).strip() in ["", "nan", "None", "No Encontrado"]:
 diff --git a/Compras_app.py b/Compras_app.py
-index 15c9f8f..1c6edbc 100644
+index 15c9f8f..1d619f4 100644
 --- a/Compras_app.py
 +++ b/Compras_app.py
 @@ -246,7 +246,7 @@ _NAVMAP = {"📥 Datos": [("Datos y ventas", 0)],
@@ -453,6 +453,15 @@ index 15c9f8f..1c6edbc 100644
  if _nav == _SECC[0]:
      if ss.get("cmp_msg_ses"):
          (st.success if ss.cmp_msg_ses[0] else st.error)(ss.cmp_msg_ses[1])
+@@ -709,7 +716,7 @@ if _nav == _SECC[0]:
+         if not sin_fmt.empty:
+             with st.expander(f"⚠️ {len(sin_fmt)} productos con formato desconocido (no se pueden pasar a kg)"):
+                 st.dataframe(sin_fmt, hide_index=True, use_container_width=True)
+-                st.caption("Agrega el formato en la ⚙️ Configuración → Proveedores y precios → Formatos (ej: 'Env. 250gr' = 0.25).")
++                st.caption("Agrega el formato en el módulo ⚙️ 6. Configuración → Formatos (ej: 'Env. 250gr' = 0.25).")
+ 
+ # =====================================================================================
+ # TAB 2 - COBERTURA
 @@ -1275,7 +1282,7 @@ def _plan_panel():
                      f"hasta el {ss.get('_k_temp_fin'):%d/%m/%Y}. Con la compra normal se pedirían {_num(_t1['Comprar normal kg'], 1)} kg/uni.; "
                      f"con temporada, {_num(_t1['Comprar kg'], 1)}.")
@@ -467,14 +476,26 @@ index 15c9f8f..1c6edbc 100644
  if _nav == _SECC[3]:
      st.markdown("##### " + "Base de proveedores y precios (neto por kg / unidad)")
 -    sub1, sub_cond, sub2, sub3 = st.tabs(["Precios por proveedor", "Condiciones de Proveedor", "Formatos (kg por bulto)", "Importar desde tu Excel"])
-+    sub1, sub_cond, sub2 = st.tabs(["Precios por proveedor", "Condiciones de Proveedor", "Formatos (kg por bulto)"])
++    sub1, sub_cond = st.tabs(["Precios por proveedor", "Condiciones de Proveedor"])
  
      with sub1:
          st.caption("Una fila por producto + proveedor + formato. *Disponible = No* marca quiebre. "
-@@ -1568,30 +1575,6 @@ if _nav == _SECC[3]:
-             st.toast("✅ Formatos guardados", icon="✅")
-             st.rerun()
+@@ -1556,42 +1563,6 @@ if _nav == _SECC[3]:
+                 st.toast("✅ Precios guardados", icon="✅")
+                 st.rerun()
  
+-    with sub2:
+-        st.caption("Cuántos kg (o unidades) trae cada formato. Se usa para pasar ventas y compras a kg.")
+-        fd = df_formatos_db.copy()
+-        fd["Kg por bulto"] = fd["Kg por bulto"].map(lambda x: cc.to_float(x, float("nan")))
+-        edf = st.data_editor(fd, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_formatos")
+-        if st.button("💾 Guardar formatos", type="primary", key="save_formatos"):
+-            edf = edf.dropna(subset=["Formato"])
+-            _cmp_save(cc.SH_FORMATOS, edf[cc.COLS_FORMATOS])
+-            ss.cmp_formatos = edf[cc.COLS_FORMATOS].reset_index(drop=True)
+-            st.toast("✅ Formatos guardados", icon="✅")
+-            st.rerun()
+-
 -    with sub3:
 -        st.caption("Sube tu *COMPRAS Análisis Reposición de Stock* (.xlsm). Se convierte la matriz Producto × Proveedor a la tabla "
 -                   "de abajo (1 = quiebre). El formato de cada producto se toma del más usado en tu hoja Cotizaciones.")
@@ -502,7 +523,7 @@ index 15c9f8f..1c6edbc 100644
      with sub_cond:
          st.markdown("#### Condiciones de Proveedor")
          st.caption("Indica si el proveedor **factura** (si no factura, en la orden de compra no se suma IVA), su **condición de pago** y cómo "
-@@ -2434,86 +2417,6 @@ if _nav == _SECC[5]:
+@@ -2434,86 +2405,6 @@ if _nav == _SECC[5]:
  # =====================================================================================
  # TAB 7 - PROCESADOS (recetas: mix de frutos secos, granolas, etc.)
  # =====================================================================================
@@ -591,10 +612,10 @@ index 15c9f8f..1c6edbc 100644
  # =====================================================================================
 diff --git a/Configuracion_app.py b/Configuracion_app.py
 new file mode 100644
-index 0000000..0db283a
+index 0000000..7408fe1
 --- /dev/null
 +++ b/Configuracion_app.py
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,711 @@
 +import streamlit as st
 +import compras_core as cc
 +import pandas as pd
@@ -833,9 +854,9 @@ index 0000000..0db283a
 +    return df
 +
 +# ===================== MÓDULO CONFIGURACIÓN (solo Modo Administrador) =====================
-+# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes y compras_recetas (Procesados).
++# Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes compras_recetas (Procesados) y compras_formatos (Formatos).
 +# Usa las mismas claves de session_state que la Calculadora, así ambos módulos ven los datos al día.
-+subtab1, subtab2, subtab3, subtab4, subtab5 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados"])
++subtab1, subtab2, subtab3, subtab4, subtab5, subtab6 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados", "📐 Formatos"])
 +
 +with subtab1:
 +    st.subheader("📋 Identificador")
@@ -1286,6 +1307,26 @@ index 0000000..0db283a
 +        st.caption("El efecto en la compra de ingredientes se ve en Compras → Plan de compra.")
 +    else:
 +        st.info("Aún no hay recetas. Elige un producto procesado arriba y agrega sus ingredientes.")
++
++with subtab6:
++    st.subheader("📐 Formatos (kg por bulto)")
++    st.caption("Cuántos kg (o unidades) trae cada formato. Se usa para pasar ventas y compras a kg.")
++    # Misma clave de sesión que usa Compras: ambos módulos ven los formatos al día.
++    if "cmp_formatos" not in st.session_state:
++        st.session_state["cmp_formatos"] = _rec_leer(cc.SH_FORMATOS, cc.COLS_FORMATOS)
++    fd = st.session_state["cmp_formatos"].copy()
++    fd["Kg por bulto"] = fd["Kg por bulto"].map(lambda x: cc.to_float(x, float("nan")))
++    edf = st.data_editor(fd[cc.COLS_FORMATOS], num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_formatos")
++    if st.button("💾 Guardar formatos", type="primary", key="save_formatos"):
++        edf = edf.dropna(subset=["Formato"])
++        try:
++            save_df(edf[cc.COLS_FORMATOS].reset_index(drop=True), cc.SH_FORMATOS, allow_empty=True)   # respaldo en _backup_compras_formatos
++        except Exception as e:
++            st.error(f"❌ No se guardó nada (la hoja quedó intacta): {e}")
++        else:
++            st.session_state["cmp_formatos"] = edf[cc.COLS_FORMATOS].reset_index(drop=True)
++            st.toast("✅ Formatos guardados", icon="✅")
++            st.rerun()
 diff --git a/La_Trilla_app.py b/La_Trilla_app.py
 index 5acd5ae..f960c62 100644
 --- a/La_Trilla_app.py
