@@ -722,18 +722,26 @@ with subtab7:
     pd_ = st.session_state["cmp_presup"].copy()
     pd_["Fecha"] = pd_["Fecha"].map(lambda x: (lambda t: t.date() if not pd.isna(t) else None)(cc.parse_fecha_cl(x)))
     pd_["Monto"] = pd_["Monto"].map(cc.monto_cl)
-    pd_["Nota"] = pd_["Nota"].fillna("").astype(str)
+    pd_["Nota"] = pd_["Nota"].map(lambda x: "" if x is None or str(x) in ("None", "nan") else str(x))
     hoy_p = datetime.now().date()
     pd_ = pd_.sort_values("Fecha", na_position="last").reset_index(drop=True)
     ed_p = st.data_editor(pd_[cc.COLS_PRESUP], num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_presup",
                           column_config={"Fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY", required=True),
                                          "Monto": st.column_config.NumberColumn("Monto disponible (con IVA)", min_value=0, step=50000, format="$%d"),
                                          "Nota": st.column_config.TextColumn("Nota")})
-    v_ = ed_p.dropna(subset=["Fecha"])
+    v_ = ed_p.copy()
+    # el editor puede devolver fechas como date, Timestamp o texto: se dejan todas como date
+    v_["Fecha"] = v_["Fecha"].map(lambda x: (lambda t: None if pd.isna(t) else t.date())(cc.parse_fecha_cl(x)) if x is not None and str(x).strip() not in ("", "None", "NaT") else None)
+    v_["Monto"] = v_["Monto"].map(lambda x: cc.monto_cl(x) if x is not None else 0.0)
+    v_["Nota"] = v_["Nota"].map(lambda x: "" if x is None or str(x) in ("None", "nan") else str(x))
+    v_ = v_[v_["Fecha"].notna()].reset_index(drop=True)
     c1_, c2_, c3_ = st.columns(3)
     c1_.metric("Fechas con presupuesto", int(len(v_)))
     c2_.metric("Total disponible", "$" + f"{float(v_['Monto'].fillna(0).sum()):,.0f}".replace(",", "."))
-    c3_.metric("Próxima fecha", min((f for f in v_["Fecha"] if f >= hoy_p), default=None).strftime("%d/%m/%Y") if any(f >= hoy_p for f in v_["Fecha"]) else "—")
+    _fut = [f for f in v_["Fecha"] if f >= hoy_p]
+    c3_.metric("Próxima fecha", min(_fut).strftime("%d/%m/%Y") if _fut else "—")
+    if (v_["Monto"] <= 0).any():
+        st.caption("⚠️ Hay fechas sin monto: no se consideran hasta que les pongas un monto.")
     if v_["Fecha"].duplicated().any():
         st.info("Hay fechas repetidas: se suman sus montos.")
     if st.button("💾 Guardar presupuesto", type="primary", key="save_presup"):
