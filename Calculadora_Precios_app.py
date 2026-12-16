@@ -1,6 +1,7 @@
 import streamlit as st
 from precios_core import (calcular_precios_venta, calcular_redondeo, calcular_utilidad, safe_float,
-                          get_additional_costs, armar_historial, HIST_COLS, DET_COLS_LP, DET_ALL)
+                          get_additional_costs, armar_historial, HIST_COLS, DET_COLS_LP, DET_ALL,
+                          ultimos_desde_historial, texto_cambio, precio_num, norm_nombre)
 import pandas as pd
 from io import BytesIO
 import re
@@ -451,36 +452,45 @@ with tab3:
             "Precio Venta Bruto", "Redondeo", "Precio KG"
         ]].copy()
 
+        # Alerta de cambio: compara el Redondeo con el de la recepción anterior (Lista de Precios) de cada producto
+        try:
+            _lote_c = str(df_display["Lote"].iloc[0]).strip() if len(df_display) else None
+            _f_c = st.session_state.get("fecha_llegada_lp")
+            _hist_c = _leer_texto("historial_precios", HIST_COLS)
+            _ult_c = ultimos_desde_historial(_hist_c, excluir_lote=_lote_c, hasta=_f_c)
+            _txt_c = [texto_cambio(precio_num(r_), (_ult_c.get(norm_nombre(s_)) or (None,))[0]) if str(r_).strip() else ""
+                      for s_, r_ in zip(df_display["Subproducto"], df_display["Redondeo"])]
+            df_display.insert(list(df_display.columns).index("Redondeo") + 1, "Cambio", _txt_c)
+            _n_c = sum(1 for x in _txt_c if x.startswith(("▲", "▼")))
+            if _n_c:
+                st.warning(f"⚠️ {_n_c} producto(s) con cambio de precio de venta (Redondeo) respecto a la recepción anterior (▲ sube · ▼ baja).")
+        except Exception as e:
+            st.caption(f"(No se pudo calcular el cambio de precios respecto a la recepción anterior: {e})")
+
         def style_row(row):
             n = int(row["N°"])
             bg_color = "#e5e5e5" if n % 2 == 0 else "white"
-            try:
-                margen_real_str = str(row["Margen Real"]).replace("%", "")
-                margen_config_str = str(row["Margen Configurado"]).replace("%", "")
-                
-                margen_real = float(margen_real_str) if margen_real_str != "" else 0
-                margen_config = float(margen_config_str) if margen_config_str != "" else 0
-                
-                color_margen = '#00aa00' if margen_real >= margen_config else '#cc0000'
-                
-                return [
-                    f'background-color: {bg_color}',                                    # 0 N°
-                    f'background-color: {bg_color}',                                    # 1 Lote
-                    f'background-color: {bg_color}',                                    # 2 Subproducto
-                    f'background-color: {bg_color}',                                    # 3 Costo Factor
-                    f'background-color: {bg_color}',                                    # 4 Insumos + MOD y MOI
-                    f'background-color: {bg_color}',                                    # 5 Costo Neto Total
-                    f'background-color: {bg_color}',                                    # 6 Margen Configurado
-                    f'color: {color_margen}; background-color: {bg_color}',             # 7 Margen Real
-                    f'color: #1a86c7; background-color: {bg_color}',                    # 8 Utilidad Neta - Azul
-                    f'color: #ff8c00; background-color: {bg_color}',                    # 9 IVA - Naranja
-                    f'color: #cc0000; background-color: {bg_color}',                    # 10 Costos de Venta - Rojo
-                    f'background-color: {bg_color}',                                    # 11 Precio Venta Bruto
-                    f'background-color: {bg_color}',                                    # 12 Redondeo
-                    f'background-color: {bg_color}'                                     # 13 Precio KG
-                ]
-            except:
-                return [f'background-color: {bg_color}'] * 14
+            fijos = {"Utilidad Neta": "#1a86c7", "IVA": "#ff8c00", "Costos de Venta": "#cc0000"}   # azul · naranja · rojo
+            estilos = []
+            for col in row.index:
+                css = f"background-color: {bg_color}"
+                if col in fijos:
+                    css = f"color: {fijos[col]}; " + css
+                elif col == "Margen Real":
+                    try:
+                        real = float(str(row["Margen Real"]).replace("%", "") or 0)
+                        conf = float(str(row["Margen Configurado"]).replace("%", "") or 0)
+                        css = f"color: {'#00aa00' if real >= conf else '#cc0000'}; " + css
+                    except ValueError:
+                        pass
+                elif col == "Cambio":
+                    v = str(row["Cambio"])
+                    if v.startswith("▲"):
+                        css = "color: #cc0000; font-weight: 600; " + css
+                    elif v.startswith("▼"):
+                        css = "color: #00aa00; font-weight: 600; " + css
+                estilos.append(css)
+            return estilos
 
         styled_df = df_display.style.apply(style_row, axis=1)
         st.dataframe(styled_df, use_container_width=True, hide_index=True)

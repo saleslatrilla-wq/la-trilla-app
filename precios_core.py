@@ -3,6 +3,8 @@ La usan la Calculadora de Precios y el módulo Producción (Mix): así ambos cal
 Cambiar una regla aquí cambia el precio en los dos lugares."""
 import json
 import math
+import re
+import unicodedata
 import pandas as pd
 
 # Hojas de configuración que alimentan el cálculo (se editan en el módulo ⚙️ Configuración)
@@ -320,3 +322,54 @@ def armar_historial(df_precios, fecha_llegada, fecha_recepcion, hist, det, fusio
     det = pd.concat([det[~mask_d], nuevo_d[DET_ALL]], ignore_index=True)
     det["N°"] = pd.to_numeric(det["N°"], errors="coerce").fillna(0).astype(int)
     return hist, det, lote, len(d), existia
+
+
+# ==================== ALERTA DE CAMBIO DE PRECIO (solo visual, no se guarda en ninguna hoja) ====================
+def norm_nombre(s):
+    s = unicodedata.normalize("NFKD", str(s))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def precio_num(v):
+    d = re.sub(r"\D", "", str(v))
+    return int(d) if d else None
+
+
+def ultimos_desde_historial(hist, excluir_lote=None, hasta=None):
+    """{producto_norm: (último_precio, lote)} según 'historial_precios' (columnas lote, fecha_llegada, fecha_recepcion,
+    productos_json). Se recorre por fecha de llegada a bodega; si se da `hasta`, solo cuentan los lotes con llegada
+    igual o anterior a esa fecha (la recepción ANTERIOR al lote nuevo)."""
+    if hist is None or len(hist) == 0:
+        return {}
+    h = hist.assign(_ll=pd.to_datetime(hist["fecha_llegada"], errors="coerce"),
+                    _rc=pd.to_datetime(hist["fecha_recepcion"], errors="coerce"), _i=range(len(hist)))
+    h = h.sort_values(["_ll", "_rc", "_i"], na_position="first")
+    ultimo = {}
+    for _, r in h.iterrows():
+        lote = str(r["lote"]).strip()
+        if excluir_lote and lote == str(excluir_lote).strip():
+            continue
+        if hasta is not None and pd.notna(r["_ll"]) and r["_ll"] > pd.Timestamp(hasta):
+            continue
+        try:
+            prods = json.loads(r["productos_json"])
+        except Exception:
+            continue
+        for x in prods:
+            n, p = norm_nombre(x.get("Productos", "")), precio_num(x.get("Precio Venta Bruto"))
+            if n and p is not None:
+                ultimo[n] = (p, lote)
+    return ultimo
+
+
+def texto_cambio(precio, prev):
+    """▲ sube · ▼ baja · 🆕 sin recepción anterior · vacío si no cambió o no hay precio."""
+    if precio is None:
+        return ""
+    if prev is None:
+        return "🆕 nuevo"
+    d = precio - prev
+    if d == 0:
+        return ""
+    return f"{'▲ +' if d > 0 else '▼ -'}${abs(d):,}".replace(",", ".")
