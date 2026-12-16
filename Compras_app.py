@@ -25,7 +25,7 @@ def _hoy_cl():
 
 
 import compras_core as cc
-if "Frecuencia" not in cc.COLS_PROVEEDORES or "Mín. kg compra" not in cc.COLS_PROVEEDORES or "Máx. viajes" not in cc.COLS_PROVEEDORES or "max_viajes" not in cc.distribuir_viajes.__code__.co_varnames:
+if "Frecuencia" not in cc.COLS_PROVEEDORES or "Mín. kg compra" not in cc.COLS_PROVEEDORES or "Máx. viajes" not in cc.COLS_PROVEEDORES or "max_viajes" not in cc.distribuir_viajes.__code__.co_varnames or not hasattr(cc, "repartir_pagos"):
     st.error("Falta actualizar el archivo **compras_core.py** en GitHub: Compras_app.py y compras_core.py siempre deben subirse juntos. "
              "Sube la última versión de compras_core.py y reinicia la app (Manage app → Reboot).")
     st.stop()
@@ -245,7 +245,7 @@ def _cb_cargar_sesion(sid):
 _NAVMAP = {"📥 Datos": [("Datos y ventas", 0)],
            "📊 Análisis": [("Cobertura", 1), ("Cambios de venta", "cv"), ("Productos no considerados", "nc")],
            "🛒 Plan de compra": [("Plan de compra", 2)],
-           "📄 Pedidos": [("Órdenes de compra", 4), ("Logística y viajes", 5)],
+           "📄 Pedidos": [("Órdenes de compra", 4), ("Logística y viajes", 5), ("Presupuesto y cheques", "pres")],
            "⚙️ Configuración": [("Proveedores y precios", 3)]}
 hc1, hc2, hc3, hc4 = st.columns([1.3, 6.4, 1.0, 0.7], vertical_alignment="center")
 hc1.markdown("#### 🛒 Compras")
@@ -254,7 +254,7 @@ hc3.button("💾 Guardar", on_click=_cb_guardar_sesion, use_container_width=True
            help="Guarda en Google Sheets (hoja compras_sesion) todo lo que llevas: datos, cobertura, proveedores elegidos, "
                 "cantidades, productos revisados y viajes, para continuar otro día con «Cargar último registro» en 📥 Datos.")
 if hc4.button("🔄", use_container_width=True, help="Recargar bases: vuelve a leer proveedores, precios y formatos desde Google Sheets"):
-    for k in ("cmp_precios", "cmp_formatos", "cmp_provs", "cmp_pesolog"):
+    for k in ("cmp_precios", "cmp_formatos", "cmp_provs", "cmp_pesolog", "cmp_presup"):
         ss.pop(k, None)
     st.rerun()
 if ss.get("cmp_err_guardar"):
@@ -263,6 +263,7 @@ if ss.get("cmp_err_guardar"):
 df_precios_db = _get("cmp_precios", cc.SH_PRECIOS, cc.COLS_PRECIOS)
 df_formatos_db = _get("cmp_formatos", cc.SH_FORMATOS, cc.COLS_FORMATOS)
 df_provs_db = _get("cmp_provs", cc.SH_PROVEEDORES, cc.COLS_PROVEEDORES)
+df_presup_db = _get("cmp_presup", cc.SH_PRESUP, cc.COLS_PRESUP)
 if "cmp_siempre" not in st.session_state:
     st.session_state["cmp_siempre"] = pd.DataFrame(columns=cc.COLS_SIEMPRE)     # temporal: vale sólo para el análisis en curso
 df_recetas_db = _get("cmp_recetas", cc.SH_RECETAS, cc.COLS_RECETAS)
@@ -2400,6 +2401,262 @@ if _nav == _SECC[5]:
             vj = _viajes_global(lins_ret)            # ya con la distribución aplicada
             st.markdown("#### Plan de ruta")
             _render_plan_ruta(lins_ret, vj)
+
+
+# =====================================================================================
+# PRESUPUESTO Y CHEQUES: reparte cada compra en las fechas con plata disponible (⚙️ Configuración → Presupuesto)
+# =====================================================================================
+def _info_prov(p):
+    d = ss.cmp_provs
+    c = ss.get("_pm_cache")
+    if c is None or c[0] is not d:          # el mapa de proveedores se arma una sola vez mientras no cambien las condiciones
+        c = (d, _prov_map())
+        ss["_pm_cache"] = c
+    return c[1].get(cc.norm(p), {"factura": True, "cond": "", "entrega": "", "retiro": False})
+
+
+def _mk_compra(prov, fecha, lns, origen, ini_, pre):
+    """Una compra (viaje / pedido / compra directa) con su total con IVA, condición de pago y urgencia (cuándo quiebra si no se compra)."""
+    inf = _info_prov(prov)
+    fac = 1.19 if inf["factura"] else 1.0
+    det = []
+    for l in lns:
+        q = cc.fecha_quiebre(l["Stock"] + l.get("_prev", 0.0), l["Diaria"], ini_, pre)
+        det.append({"Producto": l["Producto"], "Total": l["NetoV"] * fac, "Quiebre": q})
+    qs = [d["Quiebre"] for d in det if d["Quiebre"]]
+    return {"id": f"{prov}|{origen}", "prov": prov, "origen": origen, "fecha": fecha, "total": round(sum(d["Total"] for d in det)),
+            "dias": cc.dias_credito(inf["cond"]), "cond": inf["cond"] or "sin condición", "urg": min(qs) if qs else None, "det": det}
+
+
+def _con_prev(lns, asig_by, j):
+    for l in lns:
+        r = asig_by.get(l["Clave"])
+        l["_prev"] = (sum(int(r[f"V{i}"]) for i in range(1, j)) * l["Kg bulto"]) if r else 0.0
+    return lns
+
+
+def _compras_de_viajes(lins_ret, asig, fechas, ini_, pre):
+    asig_by = {r["Clave"]: r for r in asig.to_dict("records")}
+    out = []
+    for j in range(1, len(fechas) + 1):
+        fl = _con_prev(_lineas_de_viaje(lins_ret, asig, j), asig_by, j)
+        por = {}
+        for l in fl:
+            por.setdefault(l["Proveedor"], []).append(l)
+        for p_, ls in por.items():
+            out.append(_mk_compra(p_, fechas[j - 1], ls, f"Viaje {j}", ini_, pre))
+    return out
+
+
+def _compras_fijas(ok, ini_, pre, hoy):
+    """Compras que no dependen de las fechas del camión: despachos en tienda (por pedido) y compras directas (hoy)."""
+    out = []
+    for p_, g_ in ok.groupby("Proveedor"):
+        inf = _info_prov(p_)
+        if inf["retiro"]:
+            continue
+        d_ = _pedidos_despacho(g_, inf)
+        if d_:
+            asig_by = {r["Clave"]: r for r in d_["asig"].to_dict("records")}
+            for j, (_C, D_) in enumerate(d_["cal"], start=1):
+                fl = _con_prev(_lineas_de_viaje(d_["lins"], d_["asig"], j, p_), asig_by, j)
+                if fl:
+                    out.append(_mk_compra(p_, D_, fl, f"Pedido {j}", ini_, pre))
+        else:
+            lns = _lineas_viaje(g_)
+            for l in lns:
+                l["NetoV"] = l["Bultos"] * l["Kg bulto"] * l["Precio"]
+            out.append(_mk_compra(p_, hoy, lns, "Compra directa", ini_, pre))
+    return out
+
+
+def _evaluar_fechas(fechas, lins_ret, fijas, presup, ini_, pre, hoy):
+    P = _params_viaje()
+    pf = _peso_fn()
+    asig = cc.distribuir_viajes(lins_ret, list(fechas), ini_, pf, P["buf"], float(ss.get("_k_col", 10.0)), P["cap"], P["llenar"], _max_viajes_map())
+    comp = fijas + _compras_de_viajes(lins_ret, asig, list(fechas), ini_, pre)
+    ch, est, sob = cc.repartir_pagos(comp, presup, hoy)
+    pb = {l["Clave"]: l["Peso bulto"] for l in lins_ret}
+    pesos = cc.pesos_por_viaje(asig, pb, len(fechas))
+    return {"fechas": list(fechas), "riesgo": int((asig["Prioridad"] == "🔴 Riesgo").sum()) if len(asig) else 0,
+            "falta": float(sum(e["falta"] for e in est.values())), "pesos": pesos,
+            "sobre_max": float(sum(max(0.0, w - P["max"]) for w in pesos)), "sobre_cap": float(sum(max(0.0, w - P["cap"]) for w in pesos)),
+            "pagado": float(sum(e["pagado"] for e in est.values()))}
+
+
+def _score_plan(e, base):
+    mov = sum(abs((a - b).days) for a, b in zip(e["fechas"], base))
+    return (e["riesgo"], round(e["sobre_max"]), round(e["falta"]), round(e["sobre_cap"]), mov)
+
+
+def _optimizar_fechas(fechas0, lins_ret, fijas, presup, ini_, pre, hoy, max_eval=500):
+    """Mueve la fecha de cada viaje (±5 días, sólo días de venta) buscando, en este orden: no quebrar stock, no pasar el máximo del camión,
+    cubrir con el presupuesto, mantener los viajes bajo la capacidad y moverse lo menos posible."""
+    pf = _peso_fn()
+    base = sorted(fechas0)
+    cache = {}
+    def ev(f):
+        k = tuple(f)
+        if k not in cache:
+            cache[k] = _evaluar_fechas(f, lins_ret, fijas, presup, ini_, pre, hoy)
+        return cache[k]
+    cur = list(base)
+    best = ev(cur)
+    for _ in range(3):
+        mejoro = False
+        for j in range(len(cur)):
+            for off in (-1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
+                if len(cache) >= max_eval:
+                    break
+                d = cur[j] + timedelta(days=off)
+                if d < ini_ or pf(d) <= 0 or d in cur:
+                    continue
+                cand = sorted(cur[:j] + [d] + cur[j + 1:])
+                e = ev(cand)
+                if _score_plan(e, base) < _score_plan(best, base):
+                    best, cur, mejoro = e, cand, True
+        if not mejoro:
+            break
+    return ev(base), best
+
+
+def _cb_aplicar_fechas(fechas):
+    ss.cmp_vjg_cfg = {"n": len(fechas), "fechas": list(fechas)}
+    ss["_vj_nonce"] = ss.get("_vj_nonce", 0) + 1
+    ss.cmp_vjg_manual = None
+    ss.cmp_vjg_asig = None
+    ss.pop("cmp_pres_sug", None)
+
+
+if _nav == "pres":
+    st.markdown("##### " + "Presupuesto y calendario de cheques")
+    sel = ss.get("cmp_plan_sel")
+    hoy = _hoy_cl()
+    presup = cc.presupuesto_dict(ss.get("cmp_presup"), hoy)
+    if sel is None or sel.empty:
+        st.info("Arma y marca las líneas en el plan de compra (🛒 Plan de compra).")
+    elif not presup:
+        st.info("No hay presupuesto cargado (o ya pasaron todas las fechas). Defínelo en el módulo **⚙️ 6. Configuración → 💵 Presupuesto**, y luego pulsa 🔄.")
+    else:
+        ok = sel[(sel["Proveedor"] != "— Sin proveedor —") & (sel["Bultos"] > 0)].copy()
+        ini_ = ss.get("_k_ini", hoy + timedelta(days=1))
+        pre = cc._prefijo_pesos(ini_, _peso_fn())
+        lins_all = _lineas_viaje(ok) if len(ok) else []
+        lins_ret = [l for l in lins_all if _info_prov(l["Proveedor"])["retiro"]]
+        fijas = _compras_fijas(ok, ini_, pre, hoy)
+        vj = _viajes_global(lins_ret) if lins_ret else None
+        compras = fijas + (_compras_de_viajes(lins_ret, vj["asig"], vj["fechas"], ini_, pre) if vj else [])
+        if not compras:
+            st.info("No hay compras con proveedor en el plan.")
+        else:
+            ch, est, sob = cc.repartir_pagos(compras, presup, hoy)
+            pm_ = {c["id"]: c for c in compras}
+            total_c = sum(c["total"] for c in compras)
+            pagado = sum(e["pagado"] for e in est.values())
+            falta = sum(e["falta"] for e in est.values())
+            disp = sum(presup.values())
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Compras del plan (con IVA)", clp(total_c))
+            m2.metric("Presupuesto disponible", clp(disp))
+            m3.metric("Cubierto con presupuesto", clp(pagado))
+            m4.metric("Falta presupuesto", clp(falta), delta=None if falta <= 0 else "sin cubrir", delta_color="inverse")
+            sin_cond = sorted({c["prov"] for c in compras if c["dias"] is None})
+            if sin_cond:
+                st.caption("⚠️ Sin condición de pago definida (se tratan como pago al día): " + ", ".join(sin_cond) + ". Defínela en 4 → Condiciones de Proveedor.")
+
+            # ---- faltantes ----
+            malas = [(k, e) for k, e in est.items() if e["falta"] > 0]
+            if not malas:
+                st.success("✅ Todas las compras del plan quedan cubiertas con el presupuesto y dentro de su plazo de pago.")
+            else:
+                st.error(f"⚠️ El presupuesto no alcanza: faltan {clp(falta)} para pagar {len(malas)} compra(s) dentro de su plazo.")
+                for k, e in sorted(malas, key=lambda x: (pm_[x[0]]["urg"] or date.max)):
+                    c = pm_[k]
+                    lns = sorted(c["det"], key=lambda d: (d["Quiebre"] is None, d["Quiebre"] or date.max))
+                    cubierto, filas_ = e["pagado"], []
+                    for d in lns:
+                        if cubierto >= d["Total"] - 1:
+                            cubierto -= d["Total"]
+                            continue
+                        parte = d["Total"] - max(cubierto, 0.0)
+                        cubierto = 0.0
+                        filas_.append({"Producto": d["Producto"], "Monto sin cubrir": parte,
+                                       "Se quedaría sin stock desde": (f"{cc.DIAS_ES[d['Quiebre'].weekday()]} {d['Quiebre']:%d/%m}" if d["Quiebre"] else "sin quiebre en el período")})
+                    with st.expander(f"{c['prov']} · {c['origen']} {c['fecha']:%d/%m} · falta {clp(e['falta'])} de {clp(c['total'])} · pagar hasta {e['vence']:%d/%m}", expanded=True):
+                        if filas_:
+                            st.dataframe(pd.DataFrame(filas_).style.format({"Monto sin cubrir": lambda v: clp(v)}), hide_index=True, use_container_width=True)
+                por_f = {}
+                for k, e in malas:
+                    por_f[e["vence"]] = por_f.get(e["vence"], 0.0) + e["falta"]
+                st.markdown("**Presupuesto adicional necesario** (debe estar disponible entre la llegada de la compra y su fecha límite):")
+                st.dataframe(pd.DataFrame([{"Fecha límite de pago": f"{f:%d/%m/%Y}", "Falta": clp(v)} for f, v in sorted(por_f.items())]),
+                             hide_index=True, use_container_width=True)
+
+            # ---- compras ----
+            st.markdown("#### Compras y su pago")
+            filas = []
+            for c in sorted(compras, key=lambda c: (c["fecha"], c["prov"])):
+                e = est[c["id"]]
+                pg = ch[ch["id"] == c["id"]] if len(ch) else ch
+                fp = " + ".join(f"{r['Fecha pago']:%d/%m}: {clp(r['Monto'])}" for r in pg.to_dict("records")) or "—"
+                filas.append({"Proveedor": c["prov"], "Compra": f"{c['origen']} · {c['fecha']:%d/%m}", "Condición": c["cond"],
+                              "Total (IVA incl.)": c["total"], "Pagar hasta": e["vence"].strftime("%d/%m/%Y"),
+                              "Cheques / pagos": fp, "Estado": "✅ Cubierta" if e["falta"] <= 0 else f"⚠️ Falta {clp(e['falta'])}"})
+            st.dataframe(pd.DataFrame(filas).style.format({"Total (IVA incl.)": lambda v: clp(v)}), hide_index=True, use_container_width=True)
+
+            # ---- calendario de cheques y uso del presupuesto ----
+            cA, cB = st.columns([1.2, 1])
+            with cA:
+                st.markdown("#### Cheques por fecha")
+                if len(ch):
+                    v = ch.copy()
+                    v["Compra"] = v["id"].map(lambda i: pm_[i]["origen"] + " · " + f"{pm_[i]['fecha']:%d/%m}")
+                    v["Fecha"] = v["Fecha pago"].map(lambda d: f"{cc.DIAS_ES[d.weekday()]} {d:%d/%m/%Y}")
+                    st.dataframe(v[["Fecha", "prov", "Compra", "Monto"]].rename(columns={"prov": "Proveedor"}).style.format({"Monto": lambda x: clp(x)}),
+                                 hide_index=True, use_container_width=True)
+                    buf = BytesIO()
+                    v[["Fecha", "prov", "Compra", "Monto"]].rename(columns={"prov": "Proveedor"}).to_excel(buf, index=False)
+                    st.download_button("⬇️ Descargar cheques (Excel)", buf.getvalue(), file_name="cheques_presupuesto.xlsx",
+                                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                else:
+                    st.caption("Sin pagos asignados.")
+            with cB:
+                st.markdown("#### Uso del presupuesto")
+                uso = []
+                for d in sorted(presup):
+                    u = float(presup[d] - sob.get(d, presup[d]))
+                    uso.append({"Fecha": f"{d:%d/%m/%Y}", "Disponible": presup[d], "Usado": u, "Sobra": float(sob.get(d, 0.0))})
+                dfu = pd.DataFrame(uso)
+                st.dataframe(dfu.style.format({c_: (lambda v: clp(v)) for c_ in ("Disponible", "Usado", "Sobra")}), hide_index=True, use_container_width=True)
+                if dfu["Sobra"].sum() > 1:
+                    st.caption(f"💡 Sobran {clp(dfu['Sobra'].sum())} sin usar. Si hay productos que puedan comprarse antes, se aprovecharían en esas fechas.")
+
+            # ---- sugerir fechas de viaje ----
+            if vj:
+                st.markdown("#### 🚚 Fechas de viaje sugeridas")
+                st.caption("Prueba mover cada viaje unos días (±5, sólo días de venta) buscando, en este orden: no quebrar stock, no pasar el máximo del camión, "
+                           "cubrir con el presupuesto dentro del plazo de pago, aprovechar bien el camión y moverse lo menos posible.")
+                if st.button("🧠 Sugerir fechas de viaje", key="btn_sug_fechas"):
+                    with st.spinner("Probando fechas…"):
+                        a_, b_ = _optimizar_fechas(vj["fechas"], lins_ret, fijas, presup, ini_, pre, hoy)
+                    ss.cmp_pres_sug = {"antes": a_, "despues": b_}
+                sg = ss.get("cmp_pres_sug")
+                if sg:
+                    a_, b_ = sg["antes"], sg["despues"]
+                    if a_["fechas"] == b_["fechas"]:
+                        st.success("Las fechas actuales ya son las mejores que encontré con estas condiciones.")
+                    else:
+                        cmp_ = pd.DataFrame({
+                            "": ["Fechas", "Productos en riesgo de quiebre", "Falta de presupuesto", "Kg sobre la capacidad", "Kg por viaje"],
+                            "Actual": [" · ".join(f"{d:%d/%m}" for d in a_["fechas"]), a_["riesgo"], clp(a_["falta"]), _num(a_["sobre_cap"], 0), " / ".join(_num(w, 0) for w in a_["pesos"])],
+                            "Sugerido": [" · ".join(f"{d:%d/%m}" for d in b_["fechas"]), b_["riesgo"], clp(b_["falta"]), _num(b_["sobre_cap"], 0), " / ".join(_num(w, 0) for w in b_["pesos"])]})
+                        st.dataframe(cmp_, hide_index=True, use_container_width=True)
+                        st.button("✅ Aplicar estas fechas a los viajes", on_click=_cb_aplicar_fechas, args=(b_["fechas"],), type="primary", key="btn_apl_fechas")
+                        st.caption("Al aplicarlas, el reparto de los viajes se recalcula con las fechas nuevas (se pierde lo ajustado a mano).")
+                    if b_["riesgo"] > 0:
+                        st.warning(f"Aun así quedan {b_['riesgo']} producto(s) con riesgo de quiebre antes del primer viaje: hay que adelantar el primer viaje o comprar directo.")
+            else:
+                st.caption("Ningún proveedor del plan se retira con el camión: las fechas vienen de sus despachos, no se pueden mover desde aquí.")
 
 
 # =====================================================================================

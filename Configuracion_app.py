@@ -238,7 +238,7 @@ def load_df(sheet_name, columns=None):
 # ===================== MÓDULO CONFIGURACIÓN (solo Modo Administrador) =====================
 # Edita las hojas: productos, backend_precios, insumos, modmoi, gastos_venta, margenes compras_recetas (Procesados) y compras_formatos (Formatos).
 # Usa las mismas claves de session_state que la Calculadora, así ambos módulos ven los datos al día.
-subtab1, subtab2, subtab3, subtab4, subtab5, subtab6 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados", "📐 Formatos"])
+subtab1, subtab2, subtab3, subtab4, subtab5, subtab6, subtab7 = st.tabs(["📋 Identificador", "🔧 Backend Precios", "📦 Costos", "📏 Márgenes", "🧪 Procesados", "📐 Formatos", "💵 Presupuesto"])
 
 with subtab1:
     st.subheader("📋 Identificador")
@@ -708,4 +708,41 @@ with subtab6:
         else:
             st.session_state["cmp_formatos"] = edf[cc.COLS_FORMATOS].reset_index(drop=True)
             st.toast("✅ Formatos guardados", icon="✅")
+            st.rerun()
+
+with subtab7:
+    st.subheader("💵 Presupuesto de compras")
+    st.caption("Plata disponible para pagar compras en cada fecha (monto **con IVA**, lo que define Contabilidad). "
+               "En 🛒 Compras → 📄 Pedidos → Presupuesto y cheques, la app reparte cada compra en estas fechas respetando la condición de pago de cada proveedor.")
+    if "cmp_presup" not in st.session_state:
+        st.session_state["cmp_presup"] = _rec_leer(cc.SH_PRESUP, cc.COLS_PRESUP)
+    pd_ = st.session_state["cmp_presup"].copy()
+    pd_["Fecha"] = pd_["Fecha"].map(lambda x: (lambda t: t.date() if not pd.isna(t) else None)(cc.parse_fecha_cl(x)))
+    pd_["Monto"] = pd_["Monto"].map(cc.monto_cl)
+    pd_["Nota"] = pd_["Nota"].fillna("").astype(str)
+    hoy_p = datetime.now().date()
+    pd_ = pd_.sort_values("Fecha", na_position="last").reset_index(drop=True)
+    ed_p = st.data_editor(pd_[cc.COLS_PRESUP], num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_presup",
+                          column_config={"Fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY", required=True),
+                                         "Monto": st.column_config.NumberColumn("Monto disponible (con IVA)", min_value=0, step=50000, format="$%d"),
+                                         "Nota": st.column_config.TextColumn("Nota")})
+    v_ = ed_p.dropna(subset=["Fecha"])
+    c1_, c2_, c3_ = st.columns(3)
+    c1_.metric("Fechas con presupuesto", int(len(v_)))
+    c2_.metric("Total disponible", "$" + f"{float(v_['Monto'].fillna(0).sum()):,.0f}".replace(",", "."))
+    c3_.metric("Próxima fecha", min((f for f in v_["Fecha"] if f >= hoy_p), default=None).strftime("%d/%m/%Y") if any(f >= hoy_p for f in v_["Fecha"]) else "—")
+    if v_["Fecha"].duplicated().any():
+        st.info("Hay fechas repetidas: se suman sus montos.")
+    if st.button("💾 Guardar presupuesto", type="primary", key="save_presup"):
+        out_ = v_.copy()
+        out_["Monto"] = out_["Monto"].fillna(0).round(0).astype(int)
+        out_["Fecha"] = out_["Fecha"].map(lambda f: f.isoformat())
+        out_ = out_.sort_values("Fecha").reset_index(drop=True)[cc.COLS_PRESUP]
+        try:
+            save_df(out_, cc.SH_PRESUP, allow_empty=True)       # respaldo en _backup_compras_presupuesto
+        except Exception as e:
+            st.error(f"❌ No se guardó nada (la hoja quedó intacta): {e}")
+        else:
+            st.session_state["cmp_presup"] = out_
+            st.toast("✅ Presupuesto guardado", icon="✅")
             st.rerun()
