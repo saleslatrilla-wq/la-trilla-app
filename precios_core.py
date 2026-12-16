@@ -70,10 +70,22 @@ def calcular_redondeo(precio_bruto, costo_total, comision_pct, margen_objetivo=4
     return int(candidato)
 
 
+def _cod(x):
+    """Código en forma canónica para comparar: 1, 1.0, '1' y '1.0' son el mismo código; '1.3' y '1,3' también."""
+    s = str(x).strip()
+    if s.lower() in ("", "nan", "none"):
+        return ""
+    try:
+        f = float(s.replace(",", "."))
+        return str(int(f)) if f == int(f) else repr(f)
+    except (ValueError, OverflowError):
+        return s
+
+
 def calcular_utilidad(cod, margenes_df):
     if pd.isna(cod) or str(cod).strip() == "":
         return 0.0
-    match = margenes_df[margenes_df["Código"].astype(str).str.strip() == str(cod).strip()]
+    match = margenes_df[margenes_df["Código"].map(_cod) == _cod(cod)]
     return float(match.iloc[0]["Margen (%)"]) if len(match) > 0 else 0.0
 
 def safe_float(val):
@@ -90,7 +102,7 @@ def get_additional_costs(codigos_str, df_costos, col_costo):
     codigos = [c.strip() for c in str(codigos_str).split() if c.strip()]
     total = 0.0
     for codigo in codigos:
-        match = df_costos[df_costos["Código"].astype(str).str.strip() == codigo]
+        match = df_costos[df_costos["Código"].map(_cod) == _cod(codigo)]
         if len(match) > 0:
             total += safe_float(match.iloc[0][col_costo])
     return total

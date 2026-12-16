@@ -438,6 +438,10 @@ with tab3:
             df_final = calcular_precios_venta(reception_df, bdb_df, backend_df, insumos_df, modmoi_df, margenes_df, gastos_venta_df)
             st.session_state.df_precios = df_final
             st.success("✅ Precios calculados con redondeo aplicado")
+            _sin = df_final[(df_final["Precio Venta Bruto"].astype(str).str.strip() == "") & (df_final["Subproducto"] != "No encontrado")]
+            if len(_sin):
+                st.warning("⚠️ Sin precio de venta (el código del Backend no tiene margen en Márgenes): "
+                           + ", ".join(sorted(_sin["Subproducto"].astype(str).unique())))
 
     if "df_precios" in st.session_state:
         df_display = st.session_state.df_precios[[
