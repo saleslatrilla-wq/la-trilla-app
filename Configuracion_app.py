@@ -711,6 +711,9 @@ with subtab6:
             st.rerun()
 
 with subtab7:
+    if not hasattr(cc, "repartir_pagos"):
+        st.error("Falta subir la última versión de **compras_core.py** a GitHub (los 3 archivos del zip van juntos) y reiniciar la app (Manage app → Reboot).")
+        st.stop()
     st.subheader("💵 Presupuesto de compras")
     st.caption("Plata disponible para pagar compras en cada fecha (monto **con IVA**, lo que define Contabilidad). "
                "En 🛒 Compras → 📄 Pedidos → Presupuesto y cheques, la app reparte cada compra en estas fechas respetando la condición de pago de cada proveedor.")
