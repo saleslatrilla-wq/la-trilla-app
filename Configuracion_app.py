@@ -711,49 +711,204 @@ with subtab6:
             st.rerun()
 
 with subtab7:
+    import calendar as _cal
+    from datetime import date as _date, timedelta as _td
     if not hasattr(cc, "repartir_pagos"):
         st.error("Falta subir la última versión de **compras_core.py** a GitHub (los 3 archivos del zip van juntos) y reiniciar la app (Manage app → Reboot).")
         st.stop()
+    _ss = st.session_state
+    _MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+    _DIAS = ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"]
+    _pesos = lambda v: "$" + f"{float(v or 0):,.0f}".replace(",", ".")
+
+    def _corto(v):
+        v = float(v or 0)
+        if v >= 1e6:
+            return f"${v / 1e6:.2f}".rstrip("0").rstrip(".").replace(".", ",") + "M"
+        if v >= 1e3:
+            return f"${v / 1e3:.0f}mil"
+        return "$0" if v <= 0 else f"${v:.0f}"
+
     st.subheader("💵 Presupuesto de compras")
     st.caption("Plata disponible para pagar compras en cada fecha (monto **con IVA**, lo que define Contabilidad). "
                "En 🛒 Compras → 📄 Pedidos → Presupuesto y cheques, la app reparte cada compra en estas fechas respetando la condición de pago de cada proveedor.")
-    if "cmp_presup" not in st.session_state:
-        st.session_state["cmp_presup"] = _rec_leer(cc.SH_PRESUP, cc.COLS_PRESUP)
-    pd_ = st.session_state["cmp_presup"].copy()
-    pd_["Fecha"] = pd_["Fecha"].map(lambda x: (lambda t: t.date() if not pd.isna(t) else None)(cc.parse_fecha_cl(x)))
-    pd_["Monto"] = pd_["Monto"].map(cc.monto_cl)
-    pd_["Nota"] = pd_["Nota"].map(lambda x: "" if x is None or str(x) in ("None", "nan") else str(x))
+
+    # ---- datos guardados -> copia de trabajo {fecha: [monto, nota]} ----
+    if "cmp_presup" not in _ss:
+        _ss["cmp_presup"] = _rec_leer(cc.SH_PRESUP, cc.COLS_PRESUP)
+
+    def _desde_hoja(df):
+        out = {}
+        for r in df.to_dict("records"):
+            t = cc.parse_fecha_cl(r.get("Fecha"))
+            if pd.isna(t):
+                continue
+            nota = r.get("Nota")
+            nota = "" if nota is None or str(nota) in ("None", "nan") else str(nota)
+            d = t.date()
+            m = cc.monto_cl(r.get("Monto"))
+            if d in out:
+                out[d][0] += m
+            else:
+                out[d] = [m, nota]
+        return out
+
+    if "pres_work" not in _ss:
+        _ss["pres_work"] = _desde_hoja(_ss["cmp_presup"])
+        _ss["pres_saved"] = {k: list(v) for k, v in _ss["pres_work"].items()}
+    _ss.setdefault("pres_ver", 0)
+    W = _ss["pres_work"]
     hoy_p = datetime.now().date()
-    pd_ = pd_.sort_values("Fecha", na_position="last").reset_index(drop=True)
-    ed_p = st.data_editor(pd_[cc.COLS_PRESUP], num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_presup",
-                          column_config={"Fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY", required=True),
-                                         "Monto": st.column_config.NumberColumn("Monto disponible (con IVA)", min_value=0, step=50000, format="$%d"),
-                                         "Nota": st.column_config.TextColumn("Nota")})
-    v_ = ed_p.copy()
-    # el editor puede devolver fechas como date, Timestamp o texto: se dejan todas como date
-    v_["Fecha"] = v_["Fecha"].map(lambda x: (lambda t: None if pd.isna(t) else t.date())(cc.parse_fecha_cl(x)) if x is not None and str(x).strip() not in ("", "None", "NaT") else None)
-    v_["Monto"] = v_["Monto"].map(lambda x: cc.monto_cl(x) if x is not None else 0.0)
-    v_["Nota"] = v_["Nota"].map(lambda x: "" if x is None or str(x) in ("None", "nan") else str(x))
-    v_ = v_[v_["Fecha"].notna()].reset_index(drop=True)
-    c1_, c2_, c3_ = st.columns(3)
-    c1_.metric("Fechas con presupuesto", int(len(v_)))
-    c2_.metric("Total disponible", "$" + f"{float(v_['Monto'].fillna(0).sum()):,.0f}".replace(",", "."))
-    _fut = [f for f in v_["Fecha"] if f >= hoy_p]
-    c3_.metric("Próxima fecha", min(_fut).strftime("%d/%m/%Y") if _fut else "—")
-    if (v_["Monto"] <= 0).any():
-        st.caption("⚠️ Hay fechas sin monto: no se consideran hasta que les pongas un monto.")
-    if v_["Fecha"].duplicated().any():
-        st.info("Hay fechas repetidas: se suman sus montos.")
-    if st.button("💾 Guardar presupuesto", type="primary", key="save_presup"):
-        out_ = v_.copy()
-        out_["Monto"] = out_["Monto"].fillna(0).round(0).astype(int)
-        out_["Fecha"] = out_["Fecha"].map(lambda f: f.isoformat())
-        out_ = out_.sort_values("Fecha").reset_index(drop=True)[cc.COLS_PRESUP]
+
+    # ---- mes a trabajar ----
+    _meses_opc = []
+    y_, m_ = hoy_p.year, hoy_p.month
+    for k in range(-1, 13):
+        yy, mm = y_ + (m_ - 1 + k) // 12, (m_ - 1 + k) % 12 + 1
+        _meses_opc.append((yy, mm))
+    _ss.setdefault("pres_mes", (y_ + m_ // 12, m_ % 12 + 1))     # por defecto, el mes siguiente
+    if _ss["pres_mes"] not in _meses_opc:
+        _ss["pres_mes"] = _meses_opc[1]
+    c_m1, c_m2, c_m3 = st.columns([0.5, 2.2, 0.5], vertical_alignment="center")
+    _im = _meses_opc.index(_ss["pres_mes"])
+    if c_m1.button("◀", use_container_width=True, disabled=_im == 0, key="pres_prev"):
+        _ss["pres_mes"] = _meses_opc[_im - 1]
+        st.rerun()
+    if c_m3.button("▶", use_container_width=True, disabled=_im == len(_meses_opc) - 1, key="pres_next"):
+        _ss["pres_mes"] = _meses_opc[_im + 1]
+        st.rerun()
+    Y, M = _ss["pres_mes"]
+    c_m2.markdown(f"<h3 style='text-align:center;margin:0'>{_MESES[M - 1]} {Y}</h3>", unsafe_allow_html=True)
+
+    # ---- resumen del mes ----
+    dias_mes = {d: v for d, v in W.items() if d.year == Y and d.month == M}
+    tot_mes = sum(v[0] for v in dias_mes.values())
+    sin_monto = sum(1 for v in dias_mes.values() if v[0] <= 0)
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("Presupuesto del mes", _pesos(tot_mes))
+    r2.metric("Días habilitados", len(dias_mes))
+    r3.metric("Promedio por día", _pesos(tot_mes / len(dias_mes)) if dias_mes else "—")
+    _fut = sorted(d for d, v in W.items() if d >= hoy_p and v[0] > 0)
+    r4.metric("Próxima fecha", _fut[0].strftime("%d/%m/%Y") if _fut else "—")
+    if sin_monto:
+        st.warning(f"⚠️ {sin_monto} día(s) habilitado(s) sin monto: no se consideran hasta que les pongas uno.")
+
+    # ---- calendario: pinchar días ----
+    def _cb_dia(d, k):
+        if _ss[k]:
+            W.setdefault(d, [float(_ss.get("pres_monto_def", 0) or 0), ""])
+        else:
+            W.pop(d, None)
+        _ss["pres_ver"] += 1
+
+    def _cb_masivo(modo):
+        n = _cal.monthrange(Y, M)[1]
+        for dd in range(1, n + 1):
+            d = _date(Y, M, dd)
+            if modo == "limpiar":
+                W.pop(d, None)
+            elif d >= hoy_p and (modo == "todos" or d.weekday() < 5):
+                W.setdefault(d, [float(_ss.get("pres_monto_def", 0) or 0), ""])
+        _ss["pres_ver"] += 1
+
+    def _cb_monto_todos():
+        v = float(_ss.get("pres_monto_def", 0) or 0)
+        for d in dias_mes:
+            if d in W:
+                W[d][0] = v
+        _ss["pres_ver"] += 1
+
+    st.markdown("**1) Marca los días con presupuesto**")
+    b1, b2, b3, b4 = st.columns([1.3, 1.6, 1, 1.4])
+    b1.number_input("Monto por defecto (con IVA)", min_value=0, step=100000, value=int(_ss.get("pres_monto_def", 1500000)),
+                    key="pres_monto_def", help="Los días que marques nacen con este monto; después puedes cambiar cada uno.")
+    b2.button("Marcar días hábiles (Lu–Vi)", on_click=_cb_masivo, args=("habiles",), use_container_width=True, key="pres_hab")
+    b3.button("Limpiar mes", on_click=_cb_masivo, args=("limpiar",), use_container_width=True, key="pres_limp")
+    b4.button("Poner monto por defecto a todos", on_click=_cb_monto_todos, use_container_width=True, key="pres_mdef",
+              disabled=not dias_mes)
+
+    fer = _ss.get("cmp_feriados") or cc.FERIADOS_DEFAULT
+    hdr = st.columns(7)
+    for i_, n_ in enumerate(_DIAS):
+        hdr[i_].markdown(f"<div style='text-align:center;font-weight:600;color:{'#cc0000' if i_ == 6 else 'inherit'}'>{n_}</div>", unsafe_allow_html=True)
+    for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(Y, M):
+        cols = st.columns(7)
+        for i_, d in enumerate(semana):
+            if d.month != M:
+                continue
+            k = f"pres_d_{d.isoformat()}_{_ss['pres_ver']}"
+            fe = fer.get(d.isoformat())
+            lab = f"**{d.day}**" + (" 🎉" if fe else "") + (f" · {_corto(W[d][0])}" if d in W else "")
+            cols[i_].checkbox(lab, value=d in W, key=k, on_change=_cb_dia, args=(d, k), disabled=d < hoy_p and d not in W,
+                              help=(fe or None))
+    st.caption("🎉 = feriado. Los días pasados no se pueden habilitar.")
+
+    # ---- montos de los días habilitados ----
+    st.markdown("**2) Ajusta el monto de cada día**")
+    if not dias_mes:
+        st.info("Marca días en el calendario para asignarles un monto.")
+    else:
+        filas = sorted(dias_mes)
+        _ss["pres_rows"] = filas
+        dfm = pd.DataFrame({"Fecha": [f"{_DIAS[d.weekday()]} {d:%d/%m/%Y}" for d in filas],
+                            "Monto": [float(W[d][0]) for d in filas], "Nota": [W[d][1] for d in filas]})
+        ek = f"ed_presup_{Y}_{M}_{_ss['pres_ver']}"
+
+        def _cb_ed(ek=ek):
+            ch = _ss.get(ek, {}).get("edited_rows", {})
+            rows = _ss.get("pres_rows", [])
+            for ri, cambios in ch.items():
+                ri = int(ri)
+                if ri >= len(rows):
+                    continue
+                d = rows[ri]
+                if d not in W:
+                    continue
+                if "Monto" in cambios:
+                    W[d][0] = cc.monto_cl(cambios["Monto"]) if cambios["Monto"] is not None else 0.0
+                if "Nota" in cambios:
+                    W[d][1] = "" if cambios["Nota"] is None else str(cambios["Nota"])
+
+        st.data_editor(dfm, hide_index=True, use_container_width=True, key=ek, on_change=_cb_ed, num_rows="fixed",
+                       height=min(600, 38 + 35 * len(dfm)),
+                       column_config={"Fecha": st.column_config.TextColumn("Fecha", disabled=True),
+                                      "Monto": st.column_config.NumberColumn("Monto disponible (con IVA)", min_value=0, step=50000, format="localized"),
+                                      "Nota": st.column_config.TextColumn("Nota")})
+
+    # ---- resumen por mes ----
+    with st.expander("📊 Resumen por mes", expanded=False):
+        res_m = {}
+        for d, v in W.items():
+            if d < hoy_p.replace(day=1):
+                continue
+            k_ = (d.year, d.month)
+            a = res_m.setdefault(k_, [0, 0.0])
+            a[0] += 1
+            a[1] += v[0]
+        if res_m:
+            st.dataframe(pd.DataFrame([{"Mes": f"{_MESES[m - 1]} {y}", "Días": n, "Presupuesto": _pesos(t)} for (y, m), (n, t) in sorted(res_m.items())]),
+                         hide_index=True, use_container_width=True)
+        else:
+            st.caption("Sin presupuesto cargado.")
+
+    # ---- guardar ----
+    cambios_p = {k: list(v) for k, v in W.items()} != _ss.get("pres_saved", {})
+    g1, g2 = st.columns([1, 3], vertical_alignment="center")
+    if cambios_p:
+        g2.warning("Hay cambios sin guardar.")
+    if g1.button("💾 Guardar presupuesto", type="primary", key="save_presup", disabled=not cambios_p, use_container_width=True):
+        out_ = pd.DataFrame([{"Fecha": d.isoformat(), "Monto": int(round(v[0])), "Nota": v[1]} for d, v in sorted(W.items())],
+                            columns=cc.COLS_PRESUP)
         try:
             save_df(out_, cc.SH_PRESUP, allow_empty=True)       # respaldo en _backup_compras_presupuesto
         except Exception as e:
             st.error(f"❌ No se guardó nada (la hoja quedó intacta): {e}")
         else:
-            st.session_state["cmp_presup"] = out_
+            _ss["cmp_presup"] = out_
+            _ss["pres_saved"] = {k: list(v) for k, v in W.items()}
             st.toast("✅ Presupuesto guardado", icon="✅")
             st.rerun()
+    if cambios_p and g1.button("↩ Descartar cambios", key="pres_desc", use_container_width=True):
+        _ss["pres_work"] = {k: list(v) for k, v in _ss["pres_saved"].items()}
+        _ss["pres_ver"] += 1
+        st.rerun()
