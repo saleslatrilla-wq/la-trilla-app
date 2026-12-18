@@ -297,7 +297,10 @@ def generar(stock_file, ventas_file):
     filas, sin_mp, resumen = pc.generar_plan(stock_df, ventas_df, prd, cfg, parciales_dict(), HOY)
 
     # snapshot de stock de materia prima (para órdenes manuales posteriores)
-    snap = stock_df[stock_df["Producto"].isin(madre_kg)][["Producto", "Cantidad Disponible"]].copy()
+    # + los productos a granel del mismo producto base (p. ej. "Nuez de Primera Cuarto Granel"): el 🥣 Mix también puede usarlos
+    _bases = {_norm_base(m) for m in madre_kg}
+    _granel = {p_ for p_ in stock_df["Producto"] if "granel" in str(p_).lower() and _norm_base(p_) in _bases}
+    snap = stock_df[stock_df["Producto"].isin(madre_kg) | stock_df["Producto"].isin(_granel)][["Producto", "Cantidad Disponible"]].copy()
     snap.columns = ["Producto", "Disponible"]; snap["Fecha"] = HOY.isoformat()
     guardar(S_STK, snap, ["Producto", "Disponible", "Fecha"])
     guardar(S_SINMP, pd.DataFrame(sin_mp, columns=["Madre", "Formatos", "Motivo", "Prioridad"]), ["Madre", "Formatos", "Motivo", "Prioridad"])
@@ -701,7 +704,8 @@ def _armar_mix(mix, kg_tot, fecha, rec_mix):
             # ---- de dónde sale (automático): primero abiertos, después stock ----
             for k, v in _disponibles(madres, parc, stock, madre_kg).items():
                 rest.setdefault(k, v)
-            origenes = sorted((k for k in rest if k[1] in madres), key=lambda k: (k[0] != "Abierto", k[1]))
+            # orden: abiertos → stock de materia prima → stock a granel
+            origenes = sorted((k for k in rest if k[1] in madres), key=lambda k: (k[0] != "Abierto", "granel" in k[1].lower(), k[1]))
             falta, partes = req, []
             for k in origenes:
                 q = round(min(falta, max(0.0, rest[k])), 3)
@@ -709,7 +713,8 @@ def _armar_mix(mix, kg_tot, fecha, rec_mix):
                     rest[k] -= q
                     falta -= q
                     consumo.append({"ingrediente": ing, "origen": k[0], "madre": k[1], "kg": q})
-                    partes.append(f"{'📦' if k[0] == 'Abierto' else '🏬'} {pc.fmt(q)} kg {'abierto' if k[0] == 'Abierto' else 'stock'}")
+                    partes.append(f"{'📦' if k[0] == 'Abierto' else '🏬'} {pc.fmt(q)} kg "
+                                  + ("abierto" if k[0] == "Abierto" else ("stock granel" if "granel" in k[1].lower() else "stock")))
             falta = round(falta, 3)
 
             # ---- lote (para costos): uno solo, o varios con kg manual ----
