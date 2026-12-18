@@ -764,41 +764,25 @@ with subtab7:
     _meses_opc = []
     y_, m_ = hoy_p.year, hoy_p.month
     for k in range(-1, 13):
-        yy, mm = y_ + (m_ - 1 + k) // 12, (m_ - 1 + k) % 12 + 1
-        _meses_opc.append((yy, mm))
+        _meses_opc.append((y_ + (m_ - 1 + k) // 12, (m_ - 1 + k) % 12 + 1))
     _ss.setdefault("pres_mes", (y_ + m_ // 12, m_ % 12 + 1))     # por defecto, el mes siguiente
     if _ss["pres_mes"] not in _meses_opc:
         _ss["pres_mes"] = _meses_opc[1]
-    c_m1, c_m2, c_m3 = st.columns([0.5, 2.2, 0.5], vertical_alignment="center")
-    _im = _meses_opc.index(_ss["pres_mes"])
-    if c_m1.button("◀", use_container_width=True, disabled=_im == 0, key="pres_prev"):
-        _ss["pres_mes"] = _meses_opc[_im - 1]
-        st.rerun()
-    if c_m3.button("▶", use_container_width=True, disabled=_im == len(_meses_opc) - 1, key="pres_next"):
-        _ss["pres_mes"] = _meses_opc[_im + 1]
-        st.rerun()
     Y, M = _ss["pres_mes"]
-    c_m2.markdown(f"<h3 style='text-align:center;margin:0'>{_MESES[M - 1]} {Y}</h3>", unsafe_allow_html=True)
-
-    # ---- resumen del mes ----
+    _im = _meses_opc.index((Y, M))
     dias_mes = {d: v for d, v in W.items() if d.year == Y and d.month == M}
     tot_mes = sum(v[0] for v in dias_mes.values())
     sin_monto = sum(1 for v in dias_mes.values() if v[0] <= 0)
-    r1, r2, r3, r4 = st.columns(4)
-    r1.metric("Presupuesto del mes", _pesos(tot_mes))
-    r2.metric("Días habilitados", len(dias_mes))
-    r3.metric("Promedio por día", _pesos(tot_mes / len(dias_mes)) if dias_mes else "—")
-    _fut = sorted(d for d, v in W.items() if d >= hoy_p and v[0] > 0)
-    r4.metric("Próxima fecha", _fut[0].strftime("%d/%m/%Y") if _fut else "—")
-    if sin_monto:
-        st.warning(f"⚠️ {sin_monto} día(s) habilitado(s) sin monto: no se consideran hasta que les pongas uno.")
+    fer = _ss.get("cmp_feriados") or cc.FERIADOS_DEFAULT
 
-    # ---- calendario: pinchar días ----
-    def _cb_dia(d, k):
-        if _ss[k]:
-            W.setdefault(d, [float(_ss.get("pres_monto_def", 0) or 0), ""])
-        else:
+    def _cb_mes(paso):
+        _ss["pres_mes"] = _meses_opc[_meses_opc.index(_ss["pres_mes"]) + paso]
+
+    def _cb_dia(d):
+        if d in W:
             W.pop(d, None)
+        else:
+            W[d] = [float(_ss.get("pres_monto_def", 0) or 0), ""]
         _ss["pres_ver"] += 1
 
     def _cb_masivo(modo):
@@ -807,73 +791,132 @@ with subtab7:
             d = _date(Y, M, dd)
             if modo == "limpiar":
                 W.pop(d, None)
-            elif d >= hoy_p and (modo == "todos" or d.weekday() < 5):
+            elif d >= hoy_p and d.weekday() < 5 and d.isoformat() not in fer:
                 W.setdefault(d, [float(_ss.get("pres_monto_def", 0) or 0), ""])
         _ss["pres_ver"] += 1
 
     def _cb_monto_todos():
         v = float(_ss.get("pres_monto_def", 0) or 0)
-        for d in dias_mes:
-            if d in W:
+        for d in list(W):
+            if d.year == Y and d.month == M:
                 W[d][0] = v
         _ss["pres_ver"] += 1
 
-    st.markdown("**1) Marca los días con presupuesto**")
-    b1, b2, b3, b4 = st.columns([1.3, 1.6, 1, 1.4])
-    b1.number_input("Monto por defecto (con IVA)", min_value=0, step=100000, value=int(_ss.get("pres_monto_def", 1500000)),
-                    key="pres_monto_def", help="Los días que marques nacen con este monto; después puedes cambiar cada uno.")
-    b2.button("Marcar días hábiles (Lu–Vi)", on_click=_cb_masivo, args=("habiles",), use_container_width=True, key="pres_hab")
-    b3.button("Limpiar mes", on_click=_cb_masivo, args=("limpiar",), use_container_width=True, key="pres_limp")
-    b4.button("Poner monto por defecto a todos", on_click=_cb_monto_todos, use_container_width=True, key="pres_mdef",
-              disabled=not dias_mes)
+    # ---- estilos del calendario (sólo dentro de esta pestaña) ----
+    css = """
+    <style>
+    .st-key-pres_cal {background: var(--secondary-background-color, #f6f7f9); border-radius: 16px; padding: 14px 14px 10px 14px;}
+    .st-key-pres_cal [data-testid="stHorizontalBlock"] {gap: 6px !important;}
+    .st-key-pres_cal [data-testid="stVerticalBlock"] {gap: 6px !important;}
+    .st-key-pres_prev button, .st-key-pres_next button {height: 36px !important; min-height: 36px !important; border: none !important;
+        background: transparent !important; font-size: 22px;}
+    .st-key-pres_prev button p, .st-key-pres_next button p {font-size: 24px !important; font-weight: 400 !important;}
+    .st-key-pres_prev button:hover, .st-key-pres_next button:hover {background: rgba(46,125,50,.1) !important; transform: none !important;}
+    .st-key-pres_cal [data-testid="stColumn"] {min-width: 0 !important;}
+    .st-key-pres_cal .stButton button {width: 100%; height: 54px; min-height: 54px; padding: 4px 2px; border-radius: 10px;
+        border: 1px solid rgba(49,51,63,.12); background: #fff; box-shadow: none; transition: all .12s ease;}
+    .st-key-pres_cal .stButton button:hover {border-color: #2e7d32; transform: translateY(-1px);}
+    .st-key-pres_cal .stButton button p {white-space: pre-line; line-height: 1.15; font-size: 15px; font-weight: 600; margin: 0;}
+    .st-key-pres_cal .stButton button[kind="primary"] {background: #2e7d32; border-color: #2e7d32; color: #fff;}
+    .st-key-pres_cal .stButton button[kind="primary"] p {color: #fff;}
+    .st-key-pres_cal .stButton button:disabled {background: transparent; border-color: transparent; opacity: .35;}
+    .pres-dow {text-align: center; font-size: 12px; font-weight: 700; letter-spacing: .04em; color: rgba(49,51,63,.6); padding-bottom: 2px;}
+    .pres-dow.dom {color: #c62828;}
+    .pres-mes {text-align: center; font-size: 1.35rem; font-weight: 700; margin: 0; padding-top: 4px;}
+    .pres-ley {font-size: 12px; color: rgba(49,51,63,.6); margin: 4px 0 2px 0;}
+    .pres-ley span {display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin: 0 4px 0 10px; vertical-align: -1px;}
+    """
+    for d_ in (_date(Y, M, dd) for dd in range(1, _cal.monthrange(Y, M)[1] + 1)):
+        kk = f"pd_{d_.isoformat()}"
+        if d_.isoformat() in fer and d_ not in W:
+            css += f".st-key-{kk} button p {{color: #c62828 !important;}}\n"
+        if d_ == hoy_p:
+            css += f".st-key-{kk} button {{outline: 2px solid #1565c0; outline-offset: 1px;}}\n"
+    st.markdown(css + "</style>", unsafe_allow_html=True)
 
-    fer = _ss.get("cmp_feriados") or cc.FERIADOS_DEFAULT
-    hdr = st.columns(7)
-    for i_, n_ in enumerate(_DIAS):
-        hdr[i_].markdown(f"<div style='text-align:center;font-weight:600;color:{'#cc0000' if i_ == 6 else 'inherit'}'>{n_}</div>", unsafe_allow_html=True)
-    for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(Y, M):
-        cols = st.columns(7)
-        for i_, d in enumerate(semana):
-            if d.month != M:
-                continue
-            k = f"pres_d_{d.isoformat()}_{_ss['pres_ver']}"
-            fe = fer.get(d.isoformat())
-            lab = f"**{d.day}**" + (" 🎉" if fe else "") + (f" · {_corto(W[d][0])}" if d in W else "")
-            cols[i_].checkbox(lab, value=d in W, key=k, on_change=_cb_dia, args=(d, k), disabled=d < hoy_p and d not in W,
-                              help=(fe or None))
-    st.caption("🎉 = feriado. Los días pasados no se pueden habilitar.")
+    izq, der = st.columns([1.15, 1], gap="large")
 
-    # ---- montos de los días habilitados ----
-    st.markdown("**2) Ajusta el monto de cada día**")
-    if not dias_mes:
-        st.info("Marca días en el calendario para asignarles un monto.")
-    else:
-        filas = sorted(dias_mes)
-        _ss["pres_rows"] = filas
-        dfm = pd.DataFrame({"Fecha": [f"{_DIAS[d.weekday()]} {d:%d/%m/%Y}" for d in filas],
-                            "Monto": [float(W[d][0]) for d in filas], "Nota": [W[d][1] for d in filas]})
-        ek = f"ed_presup_{Y}_{M}_{_ss['pres_ver']}"
+    # ---------- calendario fijo ----------
+    with izq:
+        with st.container(key="pres_cal"):
+            n1, n2, n3 = st.columns([1, 5, 1], vertical_alignment="center")
+            n1.button("‹", key="pres_prev", on_click=_cb_mes, args=(-1,), disabled=_im == 0, use_container_width=True)
+            n2.markdown(f"<p class='pres-mes'>{_MESES[M - 1]} {Y}</p>", unsafe_allow_html=True)
+            n3.button("›", key="pres_next", on_click=_cb_mes, args=(1,), disabled=_im == len(_meses_opc) - 1, use_container_width=True)
+            hdr = st.columns(7)
+            for i_, n_ in enumerate(_DIAS):
+                hdr[i_].markdown(f"<div class='pres-dow{' dom' if i_ == 6 else ''}'>{n_}</div>", unsafe_allow_html=True)
+            for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(Y, M):
+                cols = st.columns(7)
+                for i_, d in enumerate(semana):
+                    if d.month != M:
+                        continue
+                    on = d in W
+                    lab = f"{d.day}\n{_corto(W[d][0])}" if on else f"{d.day}\n "
+                    cols[i_].button(lab, key=f"pd_{d.isoformat()}", type="primary" if on else "secondary",
+                                    on_click=_cb_dia, args=(d,), disabled=d < hoy_p and not on,
+                                    help=fer.get(d.isoformat()), use_container_width=True)
+            st.markdown("<div class='pres-ley'><span style='background:#2e7d32'></span>con presupuesto"
+                        "<span style='background:#fff;border:1px solid #ccc'></span>sin presupuesto"
+                        "<span style='background:#fff;outline:2px solid #1565c0'></span>hoy"
+                        "<span style='background:#c62828'></span>feriado</div>", unsafe_allow_html=True)
 
-        def _cb_ed(ek=ek):
-            ch = _ss.get(ek, {}).get("edited_rows", {})
-            rows = _ss.get("pres_rows", [])
-            for ri, cambios in ch.items():
-                ri = int(ri)
-                if ri >= len(rows):
-                    continue
-                d = rows[ri]
-                if d not in W:
-                    continue
-                if "Monto" in cambios:
-                    W[d][0] = cc.monto_cl(cambios["Monto"]) if cambios["Monto"] is not None else 0.0
-                if "Nota" in cambios:
-                    W[d][1] = "" if cambios["Nota"] is None else str(cambios["Nota"])
+    # ---------- panel derecho: resumen, acciones, montos ----------
+    with der:
+        k1, k2 = st.columns(2)
+        k1.metric(f"Presupuesto {_MESES[M - 1].lower()}", _pesos(tot_mes))
+        k2.metric("Días habilitados", len(dias_mes))
+        k3, k4 = st.columns(2)
+        k3.metric("Promedio por día", _pesos(tot_mes / len(dias_mes)) if dias_mes else "—")
+        _fut = sorted(d for d, v in W.items() if d >= hoy_p and v[0] > 0)
+        k4.metric("Próxima fecha", _fut[0].strftime("%d/%m/%Y") if _fut else "—")
+        if sin_monto:
+            st.warning(f"{sin_monto} día(s) sin monto: no se consideran hasta que les pongas uno.")
 
-        st.data_editor(dfm, hide_index=True, use_container_width=True, key=ek, on_change=_cb_ed, num_rows="fixed",
-                       height=min(600, 38 + 35 * len(dfm)),
-                       column_config={"Fecha": st.column_config.TextColumn("Fecha", disabled=True),
-                                      "Monto": st.column_config.NumberColumn("Monto disponible (con IVA)", min_value=0, step=50000, format="localized"),
-                                      "Nota": st.column_config.TextColumn("Nota")})
+        _ss.setdefault("pres_monto_def", 1500000)
+        _ss.setdefault("pres_monto_txt", f"{int(_ss['pres_monto_def']):,}".replace(",", "."))
+
+        def _cb_monto_txt():
+            v = int(round(cc.monto_cl(_ss["pres_monto_txt"])))
+            _ss["pres_monto_def"] = v
+            _ss["pres_monto_txt"] = f"{v:,}".replace(",", ".")
+
+        st.text_input("Monto para los días que marques (con IVA)", key="pres_monto_txt", on_change=_cb_monto_txt,
+                      help="Escríbelo como quieras: 1500000, 1.500.000 o $1.500.000.")
+        a1, a2, a3 = st.columns(3)
+        a1.button("Marcar Lu–Vi", on_click=_cb_masivo, args=("habiles",), use_container_width=True, key="pres_hab",
+                  help="Marca los días hábiles del mes desde hoy (sin feriados).")
+        a2.button("Igualar montos", on_click=_cb_monto_todos, use_container_width=True, key="pres_mdef", disabled=not dias_mes,
+                  help="Pone el monto de arriba a todos los días marcados del mes.")
+        a3.button("Limpiar mes", on_click=_cb_masivo, args=("limpiar",), use_container_width=True, key="pres_limp", disabled=not dias_mes)
+
+        if not dias_mes:
+            st.info("Pincha los días en el calendario. Cada día marcado parte con el monto de arriba; aquí podrás ajustar cada uno.")
+        else:
+            filas = sorted(dias_mes)
+            _ss["pres_rows"] = filas
+            dfm = pd.DataFrame({"Día": [f"{_DIAS[d.weekday()]} {d:%d/%m}" for d in filas],
+                                "Monto": [float(W[d][0]) for d in filas], "Nota": [W[d][1] for d in filas]})
+            ek = f"ed_presup_{Y}_{M}_{_ss['pres_ver']}"
+
+            def _cb_ed(ek=ek):
+                ch = _ss.get(ek, {}).get("edited_rows", {})
+                rows = _ss.get("pres_rows", [])
+                for ri, cambios in ch.items():
+                    ri = int(ri)
+                    if ri >= len(rows) or rows[ri] not in W:
+                        continue
+                    d = rows[ri]
+                    if "Monto" in cambios:
+                        W[d][0] = cc.monto_cl(cambios["Monto"]) if cambios["Monto"] is not None else 0.0
+                    if "Nota" in cambios:
+                        W[d][1] = "" if cambios["Nota"] is None else str(cambios["Nota"])
+
+            st.data_editor(dfm, hide_index=True, use_container_width=True, key=ek, on_change=_cb_ed, num_rows="fixed",
+                           height=min(420, 38 + 35 * len(dfm)),
+                           column_config={"Día": st.column_config.TextColumn("Día", disabled=True, width="small"),
+                                          "Monto": st.column_config.NumberColumn("Monto (con IVA)", min_value=0, step=50000, format="localized"),
+                                          "Nota": st.column_config.TextColumn("Nota")})
 
     # ---- resumen por mes ----
     with st.expander("📊 Resumen por mes", expanded=False):
