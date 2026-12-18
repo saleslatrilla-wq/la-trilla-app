@@ -26,7 +26,8 @@ SH_SESION = "compras_sesion"
 SH_SIEMPRE = "compras_siempre"
 COLS_SIEMPRE = ["Producto", "Clave", "Cantidad", "Nota"]
 SH_PRESUP = "compras_presupuesto"
-COLS_PRESUP = ["Fecha", "Monto", "Nota"]
+COLS_PRESUP = ["Fecha", "Monto", "Tipo", "Nota"]
+TIPOS_PRESUP = ["Crédito", "Al día"]      # Al día = sólo para compras al contado (sin crédito)
 SH_RECETAS = "compras_recetas"
 COLS_RECETAS = ["Producto", "Clave", "Ingrediente", "Clave ing", "Porcentaje", "Nota"]
 
@@ -1151,8 +1152,14 @@ def monto_cl(v) -> float:
         return 0.0
 
 
-def presupuesto_dict(df, hoy=None) -> dict:
-    """{fecha: monto} desde la tabla Fecha/Monto (suma si una fecha se repite; ignora filas vacías y fechas pasadas si se da `hoy`)."""
+def tipo_presup(v) -> str:
+    n = norm(v)
+    return "Al día" if n.startswith(("efec", "contado", "al dia", "aldia")) else "Crédito"
+
+
+def presupuesto_dict(df, hoy=None, por_tipo: bool = False) -> dict:
+    """{fecha: monto} desde la tabla de presupuesto (suma si una fecha se repite; ignora filas vacías y fechas pasadas si se da `hoy`).
+    Con por_tipo=True: {(fecha, 'Crédito'|'Al día'): monto}."""
     out = {}
     if df is None or len(df) == 0:
         return out
@@ -1164,54 +1171,75 @@ def presupuesto_dict(df, hoy=None) -> dict:
         f = f.date()
         if hoy is not None and f < hoy:
             continue
-        out[f] = out.get(f, 0.0) + m
+        k = (f, tipo_presup(r.get("Tipo"))) if por_tipo else f
+        out[k] = out.get(k, 0.0) + m
     return out
 
 
-def _edf(trabajos: list, presup: dict):
-    """Reparte la plata de cada fecha (de la más cercana a la más lejana) entre las compras cuya ventana de pago incluye
-    esa fecha, primero la que vence antes (a igual vencimiento, la más urgente). Devuelve (pagos, faltan, sobrante):
-    pagos [(id, fecha, monto)], faltan {id: monto sin cubrir}, sobrante {fecha: plata sin usar}."""
+def _entradas(presup: dict) -> list:
+    """Normaliza el presupuesto a [(fecha, tipo, monto)]; acepta {fecha: monto} (todo Crédito) o {(fecha, tipo): monto}."""
+    out = []
+    for k, m in presup.items():
+        d, t = (k if isinstance(k, tuple) else (k, "Crédito"))
+        out.append((d, t, float(m)))
+    return sorted(out, key=lambda e: (e[0], 0 if e[1] == "Al día" else 1))
+
+
+def _puede(t, d, tipo) -> bool:
+    """¿La compra t se puede pagar con plata de la fecha d de este tipo?
+    Al día: sólo compras al contado, con plata disponible desde hoy hasta el día de la compra.
+    Crédito: cualquier compra, dentro de su ventana de pago (llegada .. llegada + días de crédito)."""
+    if tipo == "Al día":
+        return t["contado"] and t["hoy"] <= d <= t["fecha"]
+    return t["ini"] <= d <= t["fin"]
+
+
+def _edf(trabajos: list, entradas: list):
+    """Reparte la plata de cada fecha (de la más cercana a la más lejana) entre las compras que pueden pagarse con ella,
+    primero la que vence antes (a igual vencimiento, la más urgente). Devuelve (pagos [(id, fecha, tipo, monto)],
+    faltan {id: monto sin cubrir}, sobrante {(fecha, tipo): plata sin usar})."""
     rem = {t["id"]: float(t["monto"]) for t in trabajos}
     pagos, sobrante = [], {}
-    for d in sorted(presup):
-        disp = float(presup[d])
-        elig = [t for t in trabajos if t["ini"] <= d <= t["fin"] and rem[t["id"]] > 1e-9]
+    for d, tipo, m in entradas:
+        disp = float(m)
+        elig = [t for t in trabajos if rem[t["id"]] > 1e-9 and _puede(t, d, tipo)]
         elig.sort(key=lambda t: (t["fin"], t["urg"], t["id"]))
         for t in elig:
             if disp <= 1e-9:
                 break
             x = min(disp, rem[t["id"]])
-            pagos.append((t["id"], d, x))
+            pagos.append((t["id"], d, tipo, x))
             rem[t["id"]] -= x
             disp -= x
-        sobrante[d] = disp
+        sobrante[(d, tipo)] = sobrante.get((d, tipo), 0.0) + disp
     return pagos, {k: v for k, v in rem.items() if v > 1e-6}, sobrante
 
 
 def repartir_pagos(compras: list, presup: dict, hoy: date):
     """Decide cómo pagar cada compra con el presupuesto.
-    compras: dicts {id, prov, fecha (cuando llega / se factura), total (con IVA), dias (crédito; None = al día), urg (fecha de quiebre
+    compras: dicts {id, prov, fecha (cuando llega / se factura), total (con IVA), dias (crédito; 0/None = al contado), urg (fecha de quiebre
     del producto más urgente; menor = más urgente)}.
-    Cada compra se puede pagar en una o varias fechas con presupuesto entre `fecha` y `fecha + días de crédito`.
+    presup: {fecha: monto} o {(fecha, 'Crédito'|'Al día'): monto}.
+    Una compra a crédito se paga en una o varias fechas entre su llegada y llegada + días de crédito (con presupuesto Crédito).
+    Una compra al contado se paga con presupuesto Al día (desde hoy hasta su llegada) o Crédito del mismo día de llegada.
     Se financian primero las más urgentes (las que quiebran stock antes); si el presupuesto no alcanza, la última queda parcial.
-    Devuelve (cheques: DataFrame [id, prov, Fecha pago, Monto], estado: {id: {'pagado','falta','vence'}}, sobrante {fecha: monto})."""
+    Devuelve (cheques: DataFrame [id, prov, Fecha pago, Tipo, Monto], estado: {id: {'pagado','falta','vence'}},
+    sobrante {(fecha, tipo): monto})."""
     jobs = {}
     for c in compras:
         d0 = c["fecha"]
-        dc = c.get("dias")
-        jobs[c["id"]] = {"id": c["id"], "prov": c["prov"], "ini": max(d0, hoy), "fin": d0 + timedelta(days=int(dc or 0)),
-                         "urg": c.get("urg") or date.max, "total": float(c["total"])}
-    presup = {d: m for d, m in presup.items() if d >= hoy}
+        dc = int(c.get("dias") or 0)
+        jobs[c["id"]] = {"id": c["id"], "prov": c["prov"], "ini": max(d0, hoy), "fin": d0 + timedelta(days=dc), "fecha": d0,
+                         "contado": dc == 0, "hoy": hoy, "urg": c.get("urg") or date.max, "total": float(c["total"])}
+    ent = [e for e in _entradas(presup) if e[0] >= hoy]
     comprometido = {}
-    orden = sorted(jobs.values(), key=lambda j: (j["urg"], j["fin"], j["id"]))
-    for j in orden:
+    for j in sorted(jobs.values(), key=lambda j: (j["urg"], j["fin"], j["id"])):
         if j["total"] <= 0:
             comprometido[j["id"]] = 0.0
             continue
         def ok(x):
             tr = [{**jobs[k], "monto": v} for k, v in comprometido.items() if v > 0] + [{**j, "monto": x}]
-            return not _edf(tr, presup)[1]
+            return not _edf(tr, ent)[1]
         if ok(j["total"]):
             comprometido[j["id"]] = j["total"]
             continue
@@ -1225,24 +1253,26 @@ def repartir_pagos(compras: list, presup: dict, hoy: date):
         x_ = round(lo)
         comprometido[j["id"]] = x_ if ok(x_) else math.floor(lo)
     tr = [{**jobs[k], "monto": v} for k, v in comprometido.items() if v > 0]
-    pagos, _faltan, sobrante = _edf(tr, presup)
-    # pesos enteros: se redondea cada cheque y la diferencia se carga al último de la compra
+    pagos, _faltan, _sob = _edf(tr, ent)
+    # pesos enteros: se redondea cada pago y la diferencia se carga al último de la compra
     por = {}
-    for i_, d_, m_ in pagos:
-        por.setdefault(i_, []).append([d_, m_])
+    for i_, d_, t_, m_ in pagos:
+        por.setdefault(i_, []).append([d_, t_, m_])
     filas = []
     for i_, lst in por.items():
-        lst.sort()
-        meta = comprometido[i_]
-        ent = [round(m) for _, m in lst]
-        ent[-1] += round(meta) - sum(ent)
-        for (d_, _m), e in zip(lst, ent):
+        lst.sort(key=lambda x: (x[0], x[1]))
+        ent_ = [round(m) for _, _, m in lst]
+        ent_[-1] += round(comprometido[i_]) - sum(ent_)
+        for (d_, t_, _m), e in zip(lst, ent_):
             if e > 0:
-                filas.append({"id": i_, "prov": jobs[i_]["prov"], "Fecha pago": d_, "Monto": int(e)})
-    ch = pd.DataFrame(filas, columns=["id", "prov", "Fecha pago", "Monto"])
+                filas.append({"id": i_, "prov": jobs[i_]["prov"], "Fecha pago": d_, "Tipo": t_, "Monto": int(e)})
+    ch = pd.DataFrame(filas, columns=["id", "prov", "Fecha pago", "Tipo", "Monto"])
     est = {}
     for k, j in jobs.items():
         pag = float(ch.loc[ch["id"] == k, "Monto"].sum()) if len(ch) else 0.0
         est[k] = {"pagado": pag, "falta": max(0.0, round(j["total"]) - pag), "vence": j["fin"]}
-    sob = {d: float(presup[d] - ch.loc[ch["Fecha pago"] == d, "Monto"].sum()) if len(ch) else float(presup[d]) for d in presup}
-    return ch.sort_values(["Fecha pago", "prov"]).reset_index(drop=True) if len(ch) else ch, est, sob
+    sob = {}
+    for d, t, m in ent:
+        usado = float(ch.loc[(ch["Fecha pago"] == d) & (ch["Tipo"] == t), "Monto"].sum()) if len(ch) else 0.0
+        sob[(d, t)] = sob.get((d, t), 0.0) + m - usado
+    return (ch.sort_values(["Fecha pago", "prov"]).reset_index(drop=True) if len(ch) else ch), est, sob

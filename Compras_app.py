@@ -2532,7 +2532,7 @@ if _nav == "pres":
     st.markdown("##### " + "Presupuesto y calendario de cheques")
     sel = ss.get("cmp_plan_sel")
     hoy = _hoy_cl()
-    presup = cc.presupuesto_dict(ss.get("cmp_presup"), hoy)
+    presup = cc.presupuesto_dict(ss.get("cmp_presup"), hoy, por_tipo=True)
     if sel is None or sel.empty:
         st.info("Arma y marca las líneas en el plan de compra (🛒 Plan de compra).")
     elif not presup:
@@ -2588,7 +2588,8 @@ if _nav == "pres":
                 por_f = {}
                 for k, e in malas:
                     por_f[e["vence"]] = por_f.get(e["vence"], 0.0) + e["falta"]
-                st.markdown("**Presupuesto adicional necesario** (debe estar disponible entre la llegada de la compra y su fecha límite):")
+                st.markdown("**Presupuesto adicional necesario** (debe estar disponible entre la llegada de la compra y su fecha límite; "
+                            "las compras al contado necesitan presupuesto 💵 Al día hasta el día de la compra, o presupuesto de crédito ese mismo día):")
                 st.dataframe(pd.DataFrame([{"Fecha límite de pago": f"{f:%d/%m/%Y}", "Falta": clp(v)} for f, v in sorted(por_f.items())]),
                              hide_index=True, use_container_width=True)
 
@@ -2612,10 +2613,11 @@ if _nav == "pres":
                     v = ch.copy()
                     v["Compra"] = v["id"].map(lambda i: pm_[i]["origen"] + " · " + f"{pm_[i]['fecha']:%d/%m}")
                     v["Fecha"] = v["Fecha pago"].map(lambda d: f"{cc.DIAS_ES[d.weekday()]} {d:%d/%m/%Y}")
-                    st.dataframe(v[["Fecha", "prov", "Compra", "Monto"]].rename(columns={"prov": "Proveedor"}).style.format({"Monto": lambda x: clp(x)}),
+                    v["Pago"] = v["Tipo"].map(lambda t_: "💵 Al día" if t_ == "Al día" else "🧾 Cheque / crédito")
+                    st.dataframe(v[["Fecha", "prov", "Compra", "Pago", "Monto"]].rename(columns={"prov": "Proveedor"}).style.format({"Monto": lambda x: clp(x)}),
                                  hide_index=True, use_container_width=True)
                     buf = BytesIO()
-                    v[["Fecha", "prov", "Compra", "Monto"]].rename(columns={"prov": "Proveedor"}).to_excel(buf, index=False)
+                    v[["Fecha", "prov", "Compra", "Pago", "Monto"]].rename(columns={"prov": "Proveedor"}).to_excel(buf, index=False)
                     st.download_button("⬇️ Descargar cheques (Excel)", buf.getvalue(), file_name="cheques_presupuesto.xlsx",
                                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 else:
@@ -2623,9 +2625,11 @@ if _nav == "pres":
             with cB:
                 st.markdown("#### Uso del presupuesto")
                 uso = []
-                for d in sorted(presup):
-                    u = float(presup[d] - sob.get(d, presup[d]))
-                    uso.append({"Fecha": f"{d:%d/%m/%Y}", "Disponible": presup[d], "Usado": u, "Sobra": float(sob.get(d, 0.0))})
+                for (d, t_) in sorted(presup):
+                    m_ = presup[(d, t_)]
+                    sb_ = float(sob.get((d, t_), m_))
+                    uso.append({"Fecha": f"{d:%d/%m/%Y}", "Tipo": "💵 Al día" if t_ == "Al día" else "🧾 Crédito",
+                                "Disponible": m_, "Usado": m_ - sb_, "Sobra": sb_})
                 dfu = pd.DataFrame(uso)
                 st.dataframe(dfu.style.format({c_: (lambda v: clp(v)) for c_ in ("Disponible", "Usado", "Sobra")}), hide_index=True, use_container_width=True)
                 if dfu["Sobra"].sum() > 1:
