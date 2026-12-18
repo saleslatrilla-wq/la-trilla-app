@@ -1276,3 +1276,82 @@ def repartir_pagos(compras: list, presup: dict, hoy: date):
         usado = float(ch.loc[(ch["Fecha pago"] == d) & (ch["Tipo"] == t), "Monto"].sum()) if len(ch) else 0.0
         sob[(d, t)] = sob.get((d, t), 0.0) + m - usado
     return (ch.sort_values(["Fecha pago", "prov"]).reset_index(drop=True) if len(ch) else ch), est, sob
+
+
+# ---------------------------------------------------------------------------
+# Precios de compra desde una recepción (Calculadora de Precios → compras_precios)
+# ---------------------------------------------------------------------------
+def precios_desde_recepcion(recep: pd.DataFrame, bdb: pd.DataFrame | None, fmap: dict) -> tuple[pd.DataFrame, list]:
+    """Precio neto por kg (o por unidad) de cada producto de la factura.
+    recep: Producto, Costo Neto Unitario, Cantidad (como la Recepción de la Calculadora).
+    kg por bulto: SUB1_Factor de la hoja productos (el mismo que usa la Calculadora); si no está, el formato.
+    Si un producto viene en varias líneas (lotes), se promedia ponderando por cantidad.
+    Devuelve (DataFrame [Producto, Formato, Precio Neto Kg, Kg bulto, Factura], [productos sin kg conocido])."""
+    fac = {}
+    if bdb is not None and len(bdb) and "PRODUCTO" in bdb.columns:
+        for r in bdb.to_dict("records"):
+            f = to_float(r.get("SUB1_Factor"), 0.0)
+            if f > 0:
+                fac[str(r.get("PRODUCTO", "")).strip()] = f
+    acc, sin_kg = {}, []
+    for r in recep.to_dict("records"):
+        nom = str(r.get("Producto", "") or "").strip()
+        costo = to_float(r.get("Costo Neto Unitario"), 0.0)
+        cant = to_float(r.get("Cantidad"), 0.0)
+        if not nom or costo <= 0:
+            continue
+        base, fmt = split_producto(nom)
+        kg = fac.get(nom) or kg_por_formato(fmt, fmap)
+        if not kg or kg <= 0:
+            sin_kg.append(nom)
+            continue
+        k = (norm(base), norm(fmt))
+        a = acc.setdefault(k, {"Producto": base, "Formato": fmt, "Kg bulto": float(kg), "Factura": nom, "s": 0.0, "w": 0.0})
+        w = cant if cant > 0 else 1.0
+        a["s"] += costo / kg * w
+        a["w"] += w
+    filas = [{"Producto": a["Producto"], "Formato": a["Formato"], "Precio Neto Kg": round(a["s"] / a["w"], 2),
+              "Kg bulto": a["Kg bulto"], "Factura": a["Factura"]} for a in acc.values()]
+    return pd.DataFrame(filas, columns=["Producto", "Formato", "Precio Neto Kg", "Kg bulto", "Factura"]), sorted(set(sin_kg))
+
+
+def actualizar_precios_proveedor(precios_db: pd.DataFrame, nuevos: pd.DataFrame, proveedor: str, fecha: date, nota: str = ""):
+    """Escribe en la base de precios de Compras el último precio de compra de cada producto para `proveedor`.
+    Misma oferta = mismo producto + proveedor + formato: se actualiza el precio (sólo si esta compra no es más antigua que el
+    precio guardado). Si no existe, se agrega como oferta nueva.
+    Devuelve (base actualizada [COLS_PRECIOS], cambios DataFrame [Producto, Formato, Antes, Ahora, Estado])."""
+    db = (precios_db.copy() if precios_db is not None else pd.DataFrame(columns=COLS_PRECIOS)).astype(object)
+    for c in COLS_PRECIOS:
+        if c not in db.columns:
+            db[c] = ""
+    db = db[COLS_PRECIOS].reset_index(drop=True)
+    kp = db["Producto"].map(norm)
+    kv = db["Proveedor"].map(norm)
+    kf = db["Formato"].astype(str).map(norm)
+    pv = norm(proveedor)
+    cambios, nuevas = [], []
+    for r in nuevos.to_dict("records"):
+        m = (kp == norm(r["Producto"])) & (kv == pv) & (kf == norm(r["Formato"]))
+        ahora = float(r["Precio Neto Kg"])
+        if m.any():
+            i = m[m].index[0]
+            antes = to_float(db.at[i, "Precio Neto Kg"], 0.0)
+            fa = parse_fecha_cl(db.at[i, "Actualizado"])
+            if not pd.isna(fa) and fa.date() > fecha:
+                cambios.append({"Producto": r["Producto"], "Formato": r["Formato"], "Antes": antes, "Ahora": ahora,
+                                "Estado": f"Se mantiene: hay un precio más reciente ({fa.date():%d/%m/%Y})"})
+                continue
+            db.at[i, "Precio Neto Kg"] = ahora
+            db.at[i, "Actualizado"] = fecha.isoformat()
+            db.at[i, "Disponible"] = "Sí"
+            db.at[i, "Nota"] = nota
+            est = "Sin cambio" if abs(antes - ahora) < 0.005 else ("▲ Subió" if ahora > antes else "▼ Bajó")
+            cambios.append({"Producto": r["Producto"], "Formato": r["Formato"], "Antes": antes, "Ahora": ahora, "Estado": est})
+        else:
+            nuevas.append({"Producto": r["Producto"], "Formato": r["Formato"], "Precio Neto Kg": ahora, "Proveedor": proveedor,
+                           "Disponible": "Sí", "Actualizado": fecha.isoformat(), "Nota": nota})
+            cambios.append({"Producto": r["Producto"], "Formato": r["Formato"], "Antes": None, "Ahora": ahora, "Estado": "🆕 Oferta nueva"})
+    if nuevas:
+        db = pd.concat([db, pd.DataFrame(nuevas, columns=COLS_PRECIOS)], ignore_index=True)
+    db["Precio Neto Kg"] = db["Precio Neto Kg"].map(lambda x: (lambda v: v if v > 0 else "")(to_float(x, 0.0)))
+    return db, pd.DataFrame(cambios, columns=["Producto", "Formato", "Antes", "Ahora", "Estado"])

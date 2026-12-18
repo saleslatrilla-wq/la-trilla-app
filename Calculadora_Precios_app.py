@@ -3,6 +3,7 @@ from precios_core import (calcular_precios_venta, calcular_redondeo, calcular_ut
                           get_additional_costs, armar_historial, HIST_COLS, DET_COLS_LP, DET_ALL,
                           ultimos_desde_historial, texto_cambio, precio_num, norm_nombre)
 import pandas as pd
+import compras_core as cc
 from io import BytesIO
 import re
 import math
@@ -503,20 +504,97 @@ with tab3:
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
         st.markdown("##### 📤 Enviar a Lista de Precios")
-        _bc1, _bc2 = st.columns([1, 3], vertical_alignment="bottom")
         try:
             from zoneinfo import ZoneInfo
             _hoy_lp = datetime.now(ZoneInfo("America/Santiago")).date()
         except Exception:
             _hoy_lp = datetime.now().date()
+        _NO_ACT = "— No actualizar precios de compra —"
+
+        # bases de Compras (se leen una vez por sesión; se vuelven a leer justo antes de guardar)
+        if "calc_cmp_base" not in st.session_state:
+            try:
+                _pr = _leer_texto(cc.SH_PRECIOS, cc.COLS_PRECIOS)[cc.COLS_PRECIOS]
+                _pv = _leer_texto(cc.SH_PROVEEDORES, cc.COLS_PROVEEDORES)
+                _fm = _leer_texto(cc.SH_FORMATOS, cc.COLS_FORMATOS)
+                st.session_state["calc_cmp_base"] = {"precios": _pr, "fmap": cc.build_formato_map(_fm),
+                                                     "provs": sorted({str(x).strip() for x in list(_pv["Proveedor"]) + list(_pr["Proveedor"]) if str(x).strip()},
+                                                                     key=cc.norm)}
+            except Exception as e:
+                st.session_state["calc_cmp_base"] = {"precios": pd.DataFrame(columns=cc.COLS_PRECIOS), "fmap": {}, "provs": [], "error": str(e)}
+        _cb = st.session_state["calc_cmp_base"]
+        if _cb.get("error"):
+            st.warning(f"No se pudo leer la base de precios de Compras ({_cb['error']}). Igual puedes enviar a Lista de Precios.")
+
+        def _adivinar_prov(texto, provs):
+            t = cc.norm(texto)
+            if not t or t.startswith("no encontrado"):
+                return None
+            mejor, pts = None, 0
+            for p_ in provs:
+                n_ = cc.norm(p_)
+                if n_ and (n_ in t or t.split(" / ")[0] in n_):
+                    sc = len(n_)
+                else:
+                    pal = [w for w in n_.split() if len(w) > 3]
+                    sc = sum(1 for w in pal if w in t)
+                if sc > pts:
+                    mejor, pts = p_, sc
+            return mejor
+
+        _meta = st.session_state.get("reception_metadata") or {}
+        _opts = _cb["provs"] + [_NO_ACT]
+        _sug = _adivinar_prov(_meta.get("Proveedor", ""), _cb["provs"])
+        _bc1, _bc2 = st.columns([1, 2])
         _fll = _bc1.date_input("Fecha de llegada a bodega", value=_hoy_lp, format="DD/MM/YYYY", key="fecha_llegada_lp")
-        if _bc2.button("📤 Enviar a Lista de Precios (queda recepcionado con todo el detalle)", type="primary",
-                       help="Registra el lote directamente en el historial de Lista de Precios, con costos, insumos, márgenes y precios. "
-                            "No necesitas descargar ni subir el Excel."):
+        _prov = _bc2.selectbox("Proveedor de la factura (para actualizar sus precios en 🛒 Compras)", _opts,
+                               index=_opts.index(_sug) if _sug in _opts else None, placeholder="Elige el proveedor…",
+                               key=f"prov_lp_{_meta.get('Tipo Documento', '')}",
+                               help=f"En la factura dice: {_meta.get('Proveedor', '—')}. Si no está en la lista, agrégalo en 🛒 Compras → Condiciones de Proveedor.")
+
+        _nuevos, _sin_kg = cc.precios_desde_recepcion(reception_df, bdb_df, _cb["fmap"])
+        _nota = f"{_meta.get('Tipo Documento', 'Recepción')} · Calculadora"
+        if _prov and _prov != _NO_ACT and len(_nuevos):
+            _, _camb = cc.actualizar_precios_proveedor(_cb["precios"], _nuevos, _prov, _fll, _nota)
+            _n_var = int(_camb["Estado"].str.startswith(("▲", "▼")).sum())
+            _n_new = int(_camb["Estado"].str.startswith("🆕").sum())
+            with st.expander(f"🛒 Precios de compra de {_prov} que se actualizarán: {len(_camb)} producto(s)"
+                             + (f" · {_n_var} con variación" if _n_var else "") + (f" · {_n_new} nuevo(s)" if _n_new else ""),
+                             expanded=_n_var > 0 or _n_new > 0):
+                _f = lambda v: "" if v is None or pd.isna(v) else "$" + f"{float(v):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".").rstrip("0").rstrip(",")
+                def _col_est(v):
+                    return "color: #cc0000; font-weight: 600" if str(v).startswith("▲") else ("color: #00aa00; font-weight: 600" if str(v).startswith("▼") else "")
+                st.dataframe(_camb.rename(columns={"Antes": "Precio neto kg anterior", "Ahora": "Precio neto kg nuevo"})
+                             .style.format({"Precio neto kg anterior": _f, "Precio neto kg nuevo": _f}).map(_col_est, subset=["Estado"]),
+                             hide_index=True, use_container_width=True)
+                st.caption("Precio neto por kg (o por unidad) = costo neto unitario de la factura ÷ kg del formato. "
+                           "Se guarda con la fecha de llegada; si en Compras ya hay un precio de una compra más reciente, ese no se pisa.")
+        if _sin_kg:
+            st.caption("⚠️ Sin kg por formato conocido (no se actualizan en Compras): " + ", ".join(_sin_kg[:8]) + ("…" if len(_sin_kg) > 8 else ""))
+
+        _lbl = ("📤 Enviar a Lista de Precios" + ("" if _prov == _NO_ACT else " y actualizar precios de compra")) if _prov else "📤 Enviar a Lista de Precios"
+        if st.button(_lbl, type="primary", disabled=not _prov,
+                     help="Registra el lote en Lista de Precios con todo el detalle y, si elegiste proveedor, deja su último precio de compra en 🛒 Compras."):
             try:
                 _msg = enviar_a_lista_precios(st.session_state.df_precios, _fll)
                 st.success(_msg)
             except Exception as e:
                 st.error(f"❌ No se pudo enviar a Lista de Precios: {e}")
+            else:
+                if _prov != _NO_ACT and len(_nuevos):
+                    try:
+                        _db_now = _leer_texto(cc.SH_PRECIOS, cc.COLS_PRECIOS)[cc.COLS_PRECIOS]      # base al día (por si alguien la editó)
+                        _out, _camb2 = cc.actualizar_precios_proveedor(_db_now, _nuevos, _prov, _fll, _nota)
+                        save_df(_out[cc.COLS_PRECIOS], cc.SH_PRECIOS)          # respaldo en _backup_compras_precios
+                    except Exception as e:
+                        st.warning(f"⚠️ El lote quedó en Lista de Precios, pero no se pudieron actualizar los precios de Compras: {e}")
+                    else:
+                        _cb["precios"] = _out[cc.COLS_PRECIOS]
+                        st.session_state["cmp_precios"] = _out[cc.COLS_PRECIOS].reset_index(drop=True)   # Compras ve el precio nuevo
+                        st.session_state.pop("cmp_plan_cache_key", None)
+                        _act = int((~_camb2["Estado"].str.startswith("Se mantiene")).sum())
+                        st.success(f"🛒 Precios de compra de {_prov} actualizados: {_act} producto(s).")
+        if not _prov:
+            st.caption("Elige el proveedor para habilitar el envío.")
 
 st.caption("Desarrollado para La Trilla con ❤️ • Datos en Google Sheets v1.0")
