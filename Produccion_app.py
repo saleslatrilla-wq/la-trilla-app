@@ -297,9 +297,10 @@ def generar(stock_file, ventas_file):
     filas, sin_mp, resumen = pc.generar_plan(stock_df, ventas_df, prd, cfg, parciales_dict(), HOY)
 
     # snapshot de stock de materia prima (para órdenes manuales posteriores)
-    # + los productos a granel del mismo producto base (p. ej. "Nuez de Primera Cuarto Granel"): el 🥣 Mix también puede usarlos
-    _bases = {_norm_base(m) for m in madre_kg}
-    _granel = {p_ for p_ in stock_df["Producto"] if "granel" in str(p_).lower() and _norm_base(p_) in _bases}
+    # + todos los productos a granel (p. ej. "Nuez de Primera Cuarto Granel", "Maní Blanche Granel"): el 🥣 Mix también puede
+    #   usarlos aunque no tengan materia prima en saco/bolsa en la hoja productos
+    _tipo = stock_df["Tipo de Producto"].astype(str).str.lower() if "Tipo de Producto" in stock_df.columns else pd.Series("", index=stock_df.index)
+    _granel = set(stock_df.loc[stock_df["Producto"].astype(str).str.lower().str.contains("granel") | _tipo.str.startswith("granel"), "Producto"])
     snap = stock_df[stock_df["Producto"].isin(madre_kg) | stock_df["Producto"].isin(_granel)][["Producto", "Cantidad Disponible"]].copy()
     snap.columns = ["Producto", "Disponible"]; snap["Fecha"] = HOY.isoformat()
     guardar(S_STK, snap, ["Producto", "Disponible", "Fecha"])
